@@ -185,6 +185,14 @@ WAV_HEADER_SIZE = 44
 
 # Sentinel for "argument was not passed" in update methods where
 # ``None`` is a legitimate value (e.g. clearing a column).
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
 class AlreadyStored(RuntimeError):
     """A chunk for a session whose audio is already stitched, and not
     the chunk it already has: a different recording reusing the id."""
@@ -2196,9 +2204,11 @@ class Storage:
         self,
         session_id: str,
         chunk_index: int,
-        payload: bytes,
+        payload: bytes | Path,
     ) -> int:
-        """Atomically write a chunk's WAV bytes. Returns byte size written.
+        """Atomically write a chunk: its bytes, or a file to copy (a
+        long web upload, which is not read into memory). Returns its
+        size.
 
         Safe to call repeatedly with the same ``chunk_index`` (a retry
         overwrites the previous final file). A torn upload leaves only
@@ -2209,13 +2219,16 @@ class Storage:
         sess = self.get_session(session_id)
         if sess is None:
             raise KeyError(session_id)
-        digest = hashlib.sha256(payload).hexdigest()
+        if isinstance(payload, Path):
+            size, digest = payload.stat().st_size, _file_sha256(payload)
+        else:
+            size, digest = len(payload), hashlib.sha256(payload).hexdigest()
         if self.full_audio_path(session_id).exists():
             # The audio is already stitched. The same chunk sent again
             # (the device missed the finish reply) is fine; anything
             # else is a different recording that reused this id.
-            if self._same_chunk(session_id, chunk_index, payload, digest):
-                return len(payload)
+            if self._same_chunk(session_id, chunk_index, size, digest):
+                return size
             raise AlreadyStored(f"session {session_id} already has its audio")
         if sess.status not in (STATUS_RECEIVING, STATUS_FAILED):
             raise RuntimeError(f"session {session_id} is {sess.status}; cannot accept chunks")
@@ -2232,7 +2245,11 @@ class Storage:
             tmp_path = chunks_dir / f"{_chunk_filename(chunk_index)}.tmp"
 
             with open(tmp_path, "wb") as f:
-                f.write(payload)
+                if isinstance(payload, Path):
+                    with open(payload, "rb") as src:
+                        shutil.copyfileobj(src, f, 1024 * 1024)
+                else:
+                    f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, final_path)
@@ -2249,7 +2266,7 @@ class Storage:
                         sha256 = excluded.sha256,
                         received_at = excluded.received_at
                     """,
-                    (session_id, chunk_index, len(payload), digest, now),
+                    (session_id, chunk_index, size, digest, now),
                 )
                 conn.execute(
                     "UPDATE sessions SET updated_at = ? WHERE id = ?",
@@ -2258,12 +2275,12 @@ class Storage:
             if sess.status == STATUS_FAILED:
                 self.update_status(session_id, STATUS_RECEIVING, status_detail=None)
             self._write_meta_json(session_id)
-        return len(payload)
+        return size
 
-    def _same_chunk(self, session_id: str, chunk_index: int, payload: bytes, digest: str) -> bool:
-        """Is ``payload`` the chunk this session already received at
-        ``chunk_index``? Rows from before checksums were kept compare
-        by size."""
+    def _same_chunk(self, session_id: str, chunk_index: int, size: int, digest: str) -> bool:
+        """Is this (``size``, ``digest``) the chunk the session already
+        received at ``chunk_index``? Rows from before checksums were
+        kept compare by size."""
         with self._tx() as conn:
             row = conn.execute(
                 "SELECT byte_size, sha256 FROM chunks WHERE session_id = ? AND chunk_index = ?",
@@ -2273,7 +2290,7 @@ class Storage:
             return False
         if row["sha256"]:
             return row["sha256"] == digest
-        return row["byte_size"] == len(payload)
+        return row["byte_size"] == size
 
     def list_received_chunks(self, session_id: str) -> list[int]:
         with self._tx() as conn:
@@ -3052,7 +3069,7 @@ class Storage:
         self,
         session_id: str,
         title: str,
-        audio_bytes: bytes,
+        audio_bytes: bytes | Path,
         started_at: str,
     ) -> Session:
         """Create a session, write one canonical AAC chunk, finish in

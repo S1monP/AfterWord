@@ -562,17 +562,6 @@ def api_upload_audio() -> Any:
         ), 400
 
     upload = request.files["file"]
-    raw = upload.read()
-    if not raw:
-        return jsonify({"error": "empty_file"}), 400
-    if len(raw) > cfg.max_upload_bytes:
-        return jsonify(
-            {
-                "error": "file_too_large",
-                "detail": (f"file is {len(raw)} bytes; max is {cfg.max_upload_bytes}"),
-            }
-        ), 413
-
     # Title: empty/whitespace -> default; explicit bad -> 400.
     title_input = request.form.get("title")
     if title_input is not None and title_input.strip() != "":
@@ -598,9 +587,22 @@ def api_upload_audio() -> Any:
     inbox_token = storage.new_session_id()
     inbox_path = cfg.inbox_dir / f"{inbox_token}{suffix}"
     try:
-        inbox_path.write_bytes(raw)
+        # Streamed to disk: a long recording is never held in memory.
+        upload.save(inbox_path)
+        size = inbox_path.stat().st_size
     except OSError as exc:
+        inbox_path.unlink(missing_ok=True)
         return jsonify({"error": "io_error", "detail": str(exc)}), 500
+    if not size or size > cfg.max_upload_bytes:
+        inbox_path.unlink(missing_ok=True)
+        if not size:
+            return jsonify({"error": "empty_file"}), 400
+        return jsonify(
+            {
+                "error": "file_too_large",
+                "detail": f"file is {size} bytes; max is {cfg.max_upload_bytes}",
+            }
+        ), 413
 
     started_at = _upload_started_at(request.form.get("started_at"), inbox_path, cfg)
     if title is None:
@@ -633,7 +635,6 @@ def api_upload_audio() -> Any:
                 ffmpeg_path=cfg.ffmpeg_path,
             )
 
-        aac_bytes = aac_path.read_bytes()
         if transcode.sniff_format(aac_path).kind != "aac":
             return jsonify(
                 {
@@ -645,7 +646,7 @@ def api_upload_audio() -> Any:
         sess = store.ingest_single_audio(
             session_id=inbox_token,
             title=title,
-            audio_bytes=aac_bytes,
+            audio_bytes=aac_path,
             started_at=started_at,
         )
         if title_input is not None and title_input.strip():
