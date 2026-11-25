@@ -125,6 +125,68 @@ def set_kind_by_hand(
     return sess
 
 
+def _kind_was_guessed(sess: storage.Session) -> bool:
+    """Set by the AI (or, on rows from before the source was kept, by
+    anything less sure than a person or the calendar)."""
+    if sess.kind is None:
+        return False
+    if sess.kind_source is not None:
+        return sess.kind_source == "ai"
+    return (sess.kind_confidence or 0.0) < 1.0
+
+
+def reprocess(app: Flask, session_id: str, *, from_scratch: bool = False) -> dict | None:
+    """Run the AI pipeline for a recording again.
+
+    By default it resumes: what is stored (the transcript, a summary)
+    is kept, so a failure after an hour-long transcription does not
+    pay for it twice. ``from_scratch`` drops the transcript, summary
+    and suggestions, and a kind the AI guessed, first.
+
+    In production the run is queued on the worker and this returns
+    ``{"queued": True}`` at once (the page polls); with
+    ``AFTERWORD_PIPELINE_BACKGROUND`` off it runs here and returns the
+    pipeline's result. Returns ``None`` when a run for the session is
+    already queued or running. Raises ``ValueError`` for a status that
+    cannot go back to ``ready``.
+    """
+    store = app.config["AFTERWORD_STORAGE"]
+    with _PIPELINE_LOCK:
+        if session_id in _PIPELINES_IN_FLIGHT:
+            return None
+        _PIPELINES_IN_FLIGHT.add(session_id)
+    queued = False
+    try:
+        sess = store.get_session(session_id)
+        if sess is None:
+            raise KeyError(session_id)
+        if sess.status != storage.STATUS_READY:
+            store.set_status(session_id, storage.STATUS_READY, status_detail=None)
+        else:
+            store.update_status(session_id, storage.STATUS_READY, status_detail=None)
+        if from_scratch:
+            store.delete_artifacts(session_id, "transcript", "summary", "extraction")
+            if _kind_was_guessed(sess):
+                store.set_kind(session_id, None)
+        if app.config.get("AFTERWORD_PIPELINE_BACKGROUND", True):
+            app.config["AFTERWORD_PIPELINE_QUEUE"].put(session_id)
+            queued = True  # the worker releases the in-flight guard
+            return {"queued": True}
+        providers = app.config["AFTERWORD_LLM_PROVIDERS"]
+        return processing.run_post_finish_pipeline(
+            store,
+            session_id,
+            transcript_provider=providers.get("transcript"),
+            classifier=providers.get("text"),
+            llm_provider=providers.get("text"),
+            resume=True,
+        ) or {"ok": False, "reason": "not_ready"}
+    finally:
+        if not queued:
+            with _PIPELINE_LOCK:
+                _PIPELINES_IN_FLIGHT.discard(session_id)
+
+
 def _start_pipeline_worker(app: Flask) -> threading.Thread:
     """Start the FIFO pipeline worker for ``app`` (one per app, daemon).
 

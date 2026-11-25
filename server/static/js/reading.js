@@ -20,6 +20,7 @@
     move: "M3 6h6l2 2h10v11H3zM11 14h6M15 12l2 2-2 2",
     tag: "M3 12V4h8l10 10-8 8zM7.5 7.5h.01",
     trash: "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13",
+    retry: "M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7",
     play: "M8 5v14l11-7z",
     pause: "M7 5h4v14H7zM13 5h4v14h-4z",
   };
@@ -258,6 +259,16 @@
         return { label: c.name, swatch: c.cc, checked: course && c.id === course.id, onSelect: function () { setCourse(id, c.id, "Moved to " + c.name); } };
       }).concat([{ label: "No course", swatch: "cc-0", checked: !course, onSelect: function () { setCourse(id, null, "Course removed"); } }]) });
     }
+    if (d.audio) items.push({ label: "Process again from scratch", icon: P.retry, onSelect: function () {
+      AW.confirm({
+        title: "Process it again from scratch?", name: title,
+        text: "It is transcribed and summarised again, which uses AI credits. A section the AI chose is chosen again; suggestions you haven't added are made again.",
+        ok: "Process again", plain: true,
+      }).then(function (yes) {
+        if (!yes) return;
+        reprocess(id, true).catch(function (err) { AW.toast(err.message || "Could not start it"); });
+      });
+    } });
     items.push({ sep: true });
     items.push({ label: "Delete", icon: P.trash, danger: true, onSelect: function () {
       AW.confirm({
@@ -283,10 +294,17 @@
     var b = e.target.closest("[data-retry]");
     if (!b) return;
     b.disabled = true; b.lastChild.textContent = "Working…";
-    AW.api("POST", "/api/v1/sessions/" + b.dataset.retry + "/transcribe")
-      .then(function () { AW.toastNext("Processed again"); location.reload(); })
+    reprocess(b.dataset.retry, false)
       .catch(function (err) { b.disabled = false; b.lastChild.textContent = "Retry"; AW.toast(err.message || "It failed again"); });
   });
+  // Queue a recording again; the reloaded page shows it processing.
+  function reprocess(id, fromScratch) {
+    return AW.api("POST", "/api/v1/sessions/" + id + "/transcribe", { from_scratch: !!fromScratch })
+      .then(function (r) {
+        AW.toastNext(r && r.reason === "queued" ? "Processing it again" : "Processed again");
+        location.href = recUrl(id);
+      });
+  }
   // #actions in the address opens the reader's actions menu.
   if (location.hash === "#actions") {
     var dots = document.querySelector(AW.isPhone() ? ".pbar [data-rec-menu]" : ".reader__dots");

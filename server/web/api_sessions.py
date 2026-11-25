@@ -31,6 +31,7 @@ from web.pipeline import (
     _PIPELINES_IN_FLIGHT,
     _RETRYABLE_STATUSES,
     _enqueue_pipeline,
+    reprocess,
     set_kind_by_hand,
 )
 
@@ -199,7 +200,13 @@ def api_finish_session(session_id: str) -> Any:
         # Deterministic mode (used by tests): run inline so the
         # response reflects the final status.
         try:
-            processing.run_post_finish_pipeline(store, session_id)
+            processing.run_post_finish_pipeline(
+                store,
+                session_id,
+                transcript_provider=current_app_transcript_provider(),
+                classifier=current_app_text_provider(),
+                llm_provider=current_app_text_provider(),
+            )
         except Exception:  # pragma: no cover
             log.exception("post-finish pipeline failed for %s", session_id)
     sess = store.get_session(session_id)
@@ -215,28 +222,22 @@ def api_finish_session(session_id: str) -> Any:
 # --- API: re-run transcription pipeline (manual retry) -------------
 @bp.post("/api/v1/sessions/<session_id>/transcribe")
 def api_transcribe_session(session_id: str) -> Any:
-    """Re-run the post-finish pipeline for ``session_id``.
+    """Process a recording again (the Retry button, and "Process again
+    from scratch" in the actions menu).
 
-    Useful when the auto-pipeline failed (network blip, no
-    API key at the time, a server restart mid-pipeline, etc.)
-    and the user wants to retry without re-uploading the audio.
+    Body (optional): ``{"from_scratch": true}``. By default the run
+    resumes from what is stored, so a stored transcript is not paid
+    for twice; from scratch it is made again, and a kind the AI
+    guessed is guessed again (one set by hand or by the calendar
+    stays). See :func:`web.pipeline.reprocess`.
 
-    Behaviour:
-
-    * The session must be in a post-finish status: ``ready``,
-      ``transcribing``, ``transcribed``, ``classifying``,
-      ``summarising``, ``extracting``, ``done`` or ``failed``.
-      Intermediate states stranded by a server restart
-      mid-pipeline are reset to ``ready`` here — that is the
-      recovery path for that situation.
-    * The full pipeline (transcribe → classify → summarise →
-      extract) runs again and overwrites any prior transcript
-      artifact and kind.
-    * Returns ``409`` if another pipeline is already running
-      for this session in this process.
-
-    Returns ``200`` with ``{"ok": true/false, "session": ...}``.
-    Returns ``404`` if the session is unknown.
+    * ``202 {"ok": true, "reason": "queued"}``: queued on the worker;
+      the page polls the session's status.
+    * ``200`` with the pipeline's result when pipelines run inline
+      (``AFTERWORD_PIPELINE_BACKGROUND`` off, as in tests).
+    * ``409`` while the audio is still arriving, or when a run for
+      this recording is already queued or running.
+    * ``404`` if the session is unknown.
     """
     store = current_app_storage()
     sess = store.get_session(session_id)
@@ -255,70 +256,36 @@ def api_transcribe_session(session_id: str) -> Any:
                 "session": sess.to_api_dict(),
             }
         ), 409
-    # Prevent a background upload run and this retry from both
-    # driving the same session concurrently.
-    with _PIPELINE_LOCK:
-        if session_id in _PIPELINES_IN_FLIGHT:
-            return jsonify(
-                {
-                    "ok": False,
-                    "reason": "pipeline_running",
-                    "detail": (
-                        "an AI pipeline is already running for this "
-                        "session; reload the page in a few seconds"
-                    ),
-                    "session": sess.to_api_dict(),
-                }
-            ), 409
-        _PIPELINES_IN_FLIGHT.add(session_id)
+    payload = request.get_json(silent=True)
+    from_scratch = isinstance(payload, dict) and payload.get("from_scratch") is True
     try:
-        # Allow the retry to clobber an existing transcript /
-        # kind, and recover statuses stranded by a server
-        # restart mid-pipeline: move any post-finish status
-        # back to 'ready' so the pipeline's transition guard
-        # lets it run. All of these transitions are legal.
-        if sess.status != storage.STATUS_READY:
-            try:
-                store.set_status(
-                    session_id,
-                    storage.STATUS_READY,
-                    status_detail=None,
-                )
-            except ValueError as exc:
-                return jsonify(
-                    {
-                        "ok": False,
-                        "reason": "illegal_transition",
-                        "detail": str(exc),
-                        "session": (store.get_session(session_id).to_api_dict()),
-                    }
-                ), 409
-        # Run the pipeline synchronously. Uses the env-var-driven
-        # providers unless the test harness replaced them via
-        # ``app.config['AFTERWORD_LLM_PROVIDERS']``.
-        result = processing.run_post_finish_pipeline(
-            store,
-            session_id,
-            transcript_provider=current_app_transcript_provider(),
-            classifier=current_app_text_provider(),
-            llm_provider=current_app_text_provider(),
-        )
-    finally:
-        with _PIPELINE_LOCK:
-            _PIPELINES_IN_FLIGHT.discard(session_id)
+        result = reprocess(current_app._get_current_object(), session_id, from_scratch=from_scratch)
+    except ValueError as exc:
+        return jsonify(
+            {
+                "ok": False,
+                "reason": "illegal_transition",
+                "detail": str(exc),
+                "session": store.get_session(session_id).to_api_dict(),
+            }
+        ), 409
     sess = store.get_session(session_id)
-    # ``None`` means the session wasn't 'ready' (e.g. it's
-    # still 'receiving'). Surface that as a 409 so the UI can
-    # explain.
     if result is None:
         return jsonify(
             {
                 "ok": False,
-                "reason": "not_ready",
-                "status": sess.status if sess else None,
+                "reason": "pipeline_running",
+                "detail": (
+                    "an AI pipeline is already running for this "
+                    "session; reload the page in a few seconds"
+                ),
                 "session": sess.to_api_dict() if sess else None,
             }
         ), 409
+    if result.get("queued"):
+        return jsonify(
+            {"ok": True, "reason": "queued", "session": sess.to_api_dict() if sess else None}
+        ), 202
     return jsonify(
         {
             "ok": bool(result.get("ok")),
@@ -329,7 +296,6 @@ def api_transcribe_session(session_id: str) -> Any:
     )
 
 
-# --- API: audio serving ---------------------------------------------
 @bp.get("/api/v1/sessions/<session_id>/audio")
 def api_get_audio(session_id: str) -> Any:
     store = current_app_storage()

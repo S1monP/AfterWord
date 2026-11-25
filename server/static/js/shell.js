@@ -154,7 +154,7 @@
       wrap.innerHTML = '<div class="dialog" role="alertdialog" aria-modal="true" aria-labelledby="dlg-t">' +
         '<h2 id="dlg-t"></h2>' + (o.name ? '<p class="dialog__name"></p>' : "") + "<p class=\"dialog__text\"></p>" +
         '<div class="dialog__actions"><button type="button" class="btn" data-no>Cancel</button>' +
-        '<button type="button" class="btn btn--danger" data-yes></button></div></div>';
+        '<button type="button" class="btn ' + (o.plain ? "btn--fill" : "btn--danger") + '" data-yes></button></div></div>';
       wrap.querySelector("h2").textContent = o.title;
       if (o.name) wrap.querySelector(".dialog__name").textContent = "“" + o.name + "”";
       wrap.querySelector(".dialog__text").textContent = o.text || "";

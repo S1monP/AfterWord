@@ -1054,3 +1054,109 @@ class DeviceInputBoundsTests(LRTestCase):
         r = self.client.post("/api/v1/sessions/ab12_bounds/finish")
         self.assertNotEqual(r.status_code, 200)
         self.assertFalse(store.full_audio_path("ab12_bounds").exists())
+
+
+class _CountingAI:
+    """A working AI that counts transcriptions and classifications and
+    can fail its summary once."""
+
+    name = "counting"
+    configured = True
+
+    def __init__(self, kind="lecture", fail_summary=False):
+        self.kind, self.fail_summary = kind, fail_summary
+        self.transcribed = self.classified = 0
+
+    def transcribe(self, audio_path):
+        self.transcribed += 1
+        return "[00:00] Speaker 1: hello"
+
+    def classify(self, transcript):
+        from services.llm import Classification
+
+        self.classified += 1
+        return Classification(kind=self.kind, confidence=0.7)
+
+    def summarize(self, transcript, kind=None):
+        from services.llm import LLMError, Summary
+
+        if self.fail_summary:
+            self.fail_summary = False
+            raise LLMError("HTTP 429 rate limited")
+        return Summary(text="A summary.", key_points=[])
+
+    def extract(self, transcript, kind, recorded_at=None):
+        return []
+
+    def suggest_title(self, transcript):
+        return ""
+
+
+class ReprocessTests(LRTestCase):
+    """Retry resumes from what is stored; "from scratch" redoes it; a
+    ready recording is picked up again at start."""
+
+    def _recording(self, ai):
+        self.app.config["AFTERWORD_LLM_PROVIDERS"] = {"transcript": ai, "text": ai}
+        sid = "ab12_reprocess"
+        self.client.post("/api/v1/sessions", json={"id": sid, "expected_count": 1})
+        self.client.put(f"/api/v1/sessions/{sid}/chunks/1", data=self.make_wav(b"\x01" * 300))
+        self.client.post(f"/api/v1/sessions/{sid}/finish")
+        return sid, self.app.config["AFTERWORD_STORAGE"]
+
+    def test_retry_after_a_failed_summary_does_not_transcribe_again(self):
+        ai = _CountingAI(fail_summary=True)
+        sid, store = self._recording(ai)
+        self.assertEqual(store.get_session(sid).status, "failed")
+        r = self.client.post(f"/api/v1/sessions/{sid}/transcribe")
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual(store.get_session(sid).status, "done")
+        self.assertEqual(ai.transcribed, 1)
+
+    def test_from_scratch_transcribes_again_and_reguesses_an_ai_kind(self):
+        ai = _CountingAI(kind="lecture")
+        sid, store = self._recording(ai)
+        ai.kind = "meeting"
+        r = self.client.post(f"/api/v1/sessions/{sid}/transcribe", json={"from_scratch": True})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual((ai.transcribed, ai.classified), (2, 2))
+        self.assertEqual(store.get_session(sid).kind, "meeting")
+
+    def test_from_scratch_keeps_a_kind_set_by_hand(self):
+        ai = _CountingAI(kind="lecture")
+        sid, store = self._recording(ai)
+        self.client.post(f"/api/v1/sessions/{sid}/kind", json={"kind": "meeting"})
+        ai.kind = "other"
+        self.client.post(f"/api/v1/sessions/{sid}/transcribe", json={"from_scratch": True})
+        self.assertEqual(store.get_session(sid).kind, "meeting")
+        self.assertEqual(ai.classified, 1)
+
+    def test_in_production_retry_is_queued_and_returns_at_once(self):
+        ai = _CountingAI(fail_summary=True)
+        sid, store = self._recording(ai)
+        self.app.config["AFTERWORD_PIPELINE_BACKGROUND"] = True
+        r = self.client.post(f"/api/v1/sessions/{sid}/transcribe")
+        self.assertEqual((r.status_code, r.get_json()["reason"]), (202, "queued"))
+        for _ in range(100):
+            if store.get_session(sid).status == "done":
+                break
+            time.sleep(0.05)
+        self.assertEqual(store.get_session(sid).status, "done")
+        self.assertEqual(ai.transcribed, 1)
+
+    def test_a_ready_recording_with_a_transcript_is_resumed_at_start(self):
+        # "Move to" drops the summary and leaves it ready; the server
+        # stops before the worker gets to it.
+        ai = _CountingAI(kind="lecture")
+        sid, store = self._recording(ai)
+        store.delete_artifacts(sid, "summary", "extraction")
+        store.set_status(sid, "ready", status_detail=None)
+        self.app.config["AFTERWORD_PIPELINE_BACKGROUND"] = True
+        self.assertIn(sid, sweep_stranded_sessions(self.app))
+        for _ in range(100):
+            if store.get_session(sid).status == "done":
+                break
+            time.sleep(0.05)
+        self.assertEqual(store.get_session(sid).status, "done")
+        self.assertIsNotNone(store.get_artifact(sid, "summary"))
+        self.assertEqual(ai.transcribed, 1)
