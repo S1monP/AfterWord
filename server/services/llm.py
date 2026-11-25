@@ -366,11 +366,12 @@ def _segments_to_transcript(
 ) -> str:
     """Render verbose_json ``segments`` into transcript text.
 
-    When ``annotate_speakers`` is true and at least one segment
-    carries speaker data (``speaker`` index or ``speaker_label``
-    string), lines are rendered as ``[MM:SS] Speaker N: text``.
-    Otherwise plain per-segment text is joined with newlines.
-    Returns ``""`` when no segment has usable text.
+    Every segment with a ``start`` time gets a ``[MM:SS]`` marker (it
+    drives click-to-seek, search moments and "said at" links). When
+    ``annotate_speakers`` is true and at least one segment carries
+    speaker data (``speaker`` index or ``speaker_label`` string), the
+    speaker follows: ``[MM:SS] Speaker N: text``. Returns ``""`` when
+    no segment has usable text.
     """
     has_speakers = any(
         isinstance(s, dict) and (s.get("speaker") is not None or s.get("speaker_label"))
@@ -384,18 +385,25 @@ def _segments_to_transcript(
         if not text:
             continue
         if annotate_speakers and has_speakers:
-            label = seg.get("speaker_label")
-            if not label and seg.get("speaker") is not None:
-                label = f"Speaker {int(seg['speaker']) + 1}"
-            label = str(label)
-            ts = _format_timestamp(seg.get("start"))
-            if ts:
-                lines.append(f"[{ts}] {label}: {text}")
-            else:
-                lines.append(f"{label}: {text}")
-        else:
-            lines.append(text)
+            text = f"{_speaker_label(seg)}: {text}"
+        ts = _format_timestamp(seg.get("start"))
+        lines.append(f"[{ts}] {text}" if ts else text)
     return "\n".join(lines).strip()
+
+
+def _speaker_label(seg: dict) -> str:
+    """ "Speaker 2" from a 0-based ``speaker`` index; a model's own
+    ``speaker_label`` (or a non-numeric speaker) is used as given."""
+    label = seg.get("speaker_label")
+    if label:
+        return str(label)
+    speaker = seg.get("speaker")
+    if speaker is None:
+        return "Speaker"
+    try:
+        return f"Speaker {int(speaker) + 1}"
+    except (TypeError, ValueError):
+        return str(speaker)
 
 
 _TRANSCRIPT_LINE = re.compile(

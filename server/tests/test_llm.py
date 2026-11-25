@@ -555,7 +555,21 @@ class TranscriptionProviderTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             text = p.transcribe(_write_wav(Path(d)))
-        self.assertEqual(text, "Hello there.\nGeneral Kanobi!")
+        # No speakers, but the times stay (click-to-seek, search).
+        self.assertEqual(text, "[00:00] Hello there.\n[00:01] General Kanobi!")
+
+    def test_segments_without_a_start_have_no_marker(self):
+        text = llm._segments_to_transcript(
+            [{"text": "no time"}, {"start": 75, "text": "a time"}], annotate_speakers=True
+        )
+        self.assertEqual(text, "no time\n[01:15] a time")
+
+    def test_a_non_numeric_speaker_is_used_as_given(self):
+        text = llm._segments_to_transcript(
+            [{"start": 1, "text": "hi", "speaker": "A"}, {"start": 2, "text": "yo"}],
+            annotate_speakers=True,
+        )
+        self.assertEqual(text, "[00:01] A: hi\n[00:02] Speaker: yo")
 
     def test_transcribe_speaker_annotation_disabled(self):
         body = json.dumps(
@@ -575,7 +589,7 @@ class TranscriptionProviderTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             text = p.transcribe(_write_wav(Path(d)))
-        self.assertEqual(text, "Hello there.")
+        self.assertEqual(text, "[00:00] Hello there.")
 
     def test_transcribe_empty_segments_falls_back_to_text(self):
         body = json.dumps(
