@@ -34,8 +34,8 @@ from __future__ import annotations
 
 import datetime as _dt
 import json
+import logging
 import re
-import traceback
 
 import timeutil
 from services import filing
@@ -58,6 +58,8 @@ from storage import (
 #: What the no-key provider used to store as a transcript and summary;
 #: such recordings are put back to wait (reset_placeholder_sessions).
 _PLACEHOLDER_TRANSCRIPT = "[no transcript - no LLM provider configured]"
+
+log = logging.getLogger(__name__)
 
 # Why the pipeline stopped. Used to label the ``failed`` status so the
 # UI can distinguish "transcription failed" from "classification failed"
@@ -463,7 +465,7 @@ def run_post_finish_pipeline(
 
             ensure_memo_note(storage, session_id)
         except Exception:  # pragma: no cover  (defensive)
-            traceback.print_exc()
+            log.exception("voice memo note failed for %s", session_id)
         return {
             "ok": True,
             "kind": kind,
@@ -761,7 +763,7 @@ def _file_items(
             list(items) if kind in filing.UNLINKED_KINDS else [],
         )
     except Exception:  # pragma: no cover  (defensive)
-        traceback.print_exc()
+        log.exception("filing items failed for %s", session_id)
         return 0
     return sum(counts.values())
 
@@ -784,7 +786,7 @@ def _apply_title(storage: Storage, session_id: str, topic: str) -> None:
                 source="calendar" if base else "ai",
             )
     except Exception:  # pragma: no cover  (defensive)
-        traceback.print_exc()
+        log.exception("naming the recording failed for %s", session_id)
 
 
 def _time_match_session(storage: Storage, session_id: str) -> bool:
@@ -829,7 +831,7 @@ def _time_match_session(storage: Storage, session_id: str) -> bool:
         events.match_session(event.id, session_id, score)
         return True
     except Exception:  # pragma: no cover  (defensive)
-        traceback.print_exc()
+        log.exception("calendar match failed for %s", session_id)
         return False
 
 
@@ -865,7 +867,7 @@ def _mark_failed(
     except Exception:  # pragma: no cover
         # If even the failed-state write fails, log it but don't
         # re-raise — the pipeline must always return.
-        traceback.print_exc()
+        log.exception("could not mark %s failed", session_id)
     return {"ok": False, "reason": reason, "detail": detail}
 
 
