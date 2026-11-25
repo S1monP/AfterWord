@@ -429,3 +429,49 @@ class LongUploadTests(LRTestCase):
         self.assertGreater(len(big), storage.MAX_CHUNK_BYTES)
         sess = store.ingest_single_audio("ab12_long", "Long lecture", big, "2026-01-15T10:00:00Z")
         self.assertEqual(sess.full_audio_size, len(big))
+
+
+class FfmpegInputTests(LRTestCase):
+    @skip_without_ffmpeg
+    def test_a_playlist_pointing_at_a_url_is_not_fetched(self):
+        from services import transcode
+
+        playlist = self._tmpdir / "trick.m3u8"
+        playlist.write_text("#EXTM3U\n#EXTINF:1,\nhttp://127.0.0.1:9/x.ts\n#EXT-X-ENDLIST\n")
+        with self.assertRaises(transcode.TranscodeError):
+            transcode.transcode_to_aac(
+                playlist, self._tmpdir / "out.aac", ffmpeg_path=self._cfg.ffmpeg_path
+            )
+
+    def test_every_ffmpeg_and_ffprobe_input_is_local_files_only(self):
+        from unittest import mock
+
+        from services import transcode
+
+        src = self._tmpdir / "in.wav"
+        src.write_bytes(self.make_wav())
+        seen = []
+
+        def fake_run(cmd, *a, **kw):
+            seen.append(list(cmd))
+            return mock.Mock(returncode=1, stdout="", stderr="")
+
+        with (
+            mock.patch.object(transcode.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(transcode, "ffmpeg_available", return_value=True),
+            mock.patch.object(transcode, "ffprobe_available", return_value=True),
+        ):
+            transcode.probe_duration(src)
+            transcode.probe_creation_time(src)
+            transcode.decode_duration(src)
+            try:
+                transcode.transcode_to_aac(src, self._tmpdir / "o.aac")
+            except transcode.TranscodeError:
+                pass
+        self.assertGreaterEqual(len(seen), 4)
+        for cmd in seen:
+            with self.subTest(cmd=cmd[:3]):
+                at = cmd.index("-protocol_whitelist")
+                self.assertEqual(cmd[at + 1], "file")
+                if "-i" in cmd:
+                    self.assertLess(at, cmd.index("-i"))

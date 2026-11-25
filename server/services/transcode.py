@@ -170,6 +170,12 @@ def is_canonical_aac(fmt: AudioFormat) -> bool:
     return fmt.kind == "aac"
 
 
+#: Put before every input: ffmpeg and ffprobe may read local files
+#: only, so an uploaded file (a playlist, say) cannot make them fetch
+#: URLs or open other protocols.
+SAFE_INPUT = ("-protocol_whitelist", "file")
+
+
 def _ffprobe_path(ffmpeg_path: str) -> str:
     """Derive the ffprobe binary path from the ffmpeg path.
 
@@ -206,6 +212,7 @@ def probe_duration(
         return None
     cmd = [
         probe,
+        *SAFE_INPUT,
         "-v",
         "error",
         "-show_entries",
@@ -244,6 +251,7 @@ def probe_creation_time(
         return None
     cmd = [
         _ffprobe_path(ffmpeg_path),
+        *SAFE_INPUT,
         "-v",
         "error",
         "-show_entries",
@@ -292,6 +300,7 @@ def decode_duration(
         "error",
         "-progress",
         "pipe:1",
+        *SAFE_INPUT,
         "-i",
         str(path),
         "-map",
@@ -363,6 +372,7 @@ def _encode(
         "-hide_banner",
         "-loglevel",
         "error",
+        *SAFE_INPUT,
         "-i",
         str(src),
         *codec_args,

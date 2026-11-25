@@ -39,6 +39,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
+from services.transcode import SAFE_INPUT
+
 log = logging.getLogger(__name__)
 
 
@@ -796,6 +798,7 @@ class TranscriptionProvider(LLMProvider):
             "-hide_banner",
             "-loglevel",
             "error",
+            *SAFE_INPUT,
             "-i",
             str(audio_path),
             "-f",
@@ -877,6 +880,7 @@ class TranscriptionProvider(LLMProvider):
             "error",
             "-ss",
             f"{start:.3f}",
+            *SAFE_INPUT,
             "-i",
             str(src),
             "-t",
