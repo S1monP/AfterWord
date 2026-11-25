@@ -1006,3 +1006,41 @@ class SessionIdReuseTests(LRTestCase):
         import hashlib
 
         self.assertEqual(row["sha256"], hashlib.sha256(payload).hexdigest())
+
+
+class DeviceInputBoundsTests(LRTestCase):
+    """The device endpoints refuse counts and sizes no recorder sends."""
+
+    def _announce(self, **fields):
+        return self.client.post("/api/v1/sessions", json={"id": "ab12_bounds", **fields})
+
+    def test_expected_count_must_be_given_and_in_range(self):
+        for fields in ({}, {"expected_count": 0}, {"expected_count": -1}, {"expected_count": 501}):
+            with self.subTest(fields=fields):
+                r = self._announce(**fields)
+                self.assertEqual(r.status_code, 400, r.get_json())
+        self.assertEqual(self._announce(expected_count=500).status_code, 201)
+
+    def test_chunks_past_the_count_are_refused(self):
+        self._announce(expected_count=1)
+        r = self.client.put(
+            "/api/v1/sessions/ab12_bounds/chunks/7", data=self.make_wav(), content_type="audio/wav"
+        )
+        self.assertEqual(r.status_code, 409)
+
+    def test_an_oversized_chunk_is_refused(self):
+        self._announce(expected_count=1)
+        big = b"\0" * (storage.MAX_CHUNK_BYTES + 1)
+        r = self.client.put("/api/v1/sessions/ab12_bounds/chunks/1", data=big)
+        self.assertEqual(r.status_code, 413)
+        store = self.app.config["AFTERWORD_STORAGE"]
+        self.assertEqual(store.list_received_chunks("ab12_bounds"), [])
+
+    def test_a_session_with_no_chunks_is_never_stitched(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        self._announce(expected_count=1)
+        with store._tx() as conn:  # a row from before the bound
+            conn.execute("UPDATE sessions SET expected_count = 0 WHERE id = 'ab12_bounds'")
+        r = self.client.post("/api/v1/sessions/ab12_bounds/finish")
+        self.assertNotEqual(r.status_code, 200)
+        self.assertFalse(store.full_audio_path("ab12_bounds").exists())

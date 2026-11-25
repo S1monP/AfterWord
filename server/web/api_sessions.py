@@ -51,8 +51,15 @@ def api_create_session() -> Any:
                 "detail": "id must be 4-64 chars of [A-Za-z0-9_-]",
             }
         ), 400
+    if "expected_count" not in payload:
+        return jsonify(
+            {
+                "error": "invalid_payload",
+                "detail": "expected_count is required",
+            }
+        ), 400
     try:
-        expected_count = int(payload.get("expected_count", 0))
+        expected_count = int(payload.get("expected_count"))
         sample_rate = int(payload.get("sample_rate", 22050))
         channels = int(payload.get("channels", 1))
         bits_per_sample = int(payload.get("bits_per_sample", 32))
@@ -112,7 +119,12 @@ def api_put_chunk(session_id: str, chunk_index: int) -> Any:
     store = current_app_storage()
     if store.get_session(session_id) is None:
         return jsonify({"error": "not_found"}), 404
-    body = request.get_data(cache=False, as_text=False)
+    cap = storage.MAX_CHUNK_BYTES
+    if request.content_length is not None and request.content_length > cap:
+        return jsonify({"error": "chunk_too_large", "detail": f"max {cap} bytes"}), 413
+    body = request.stream.read(cap + 1)
+    if len(body) > cap:
+        return jsonify({"error": "chunk_too_large", "detail": f"max {cap} bytes"}), 413
     if not body:
         return jsonify({"error": "empty_body"}), 400
     try:

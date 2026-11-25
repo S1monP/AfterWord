@@ -164,6 +164,11 @@ def title_is_placeholder(sess: Session) -> bool:
 
 
 _CHUNK_INDEX_MIN = 1
+#: Most chunks a session may announce. The device writes one every
+#: 5 minutes and stops at 4 hours (48); this leaves plenty of room.
+MAX_EXPECTED_CHUNKS = 500
+#: Largest chunk body accepted. A 5-minute chunk is about 2.4 MB.
+MAX_CHUNK_BYTES = 16 * 1024 * 1024
 WAV_HEADER_SIZE = 44
 
 
@@ -1054,8 +1059,12 @@ class Storage:
         creation and False on idempotent re-announce.
         """
         validate_session_id(session_id)
-        if expected_count < 0:
-            raise ValueError("expected_count must be >= 0")
+        if (
+            isinstance(expected_count, bool)
+            or not isinstance(expected_count, int)
+            or not 1 <= expected_count <= MAX_EXPECTED_CHUNKS
+        ):
+            raise ValueError(f"expected_count must be 1 to {MAX_EXPECTED_CHUNKS}")
         if sample_rate <= 0 or channels <= 0 or bits_per_sample <= 0:
             raise ValueError("audio format fields must be positive")
         now = now_iso()
@@ -2089,7 +2098,9 @@ class Storage:
             raise AlreadyStored(f"session {session_id} already has its audio")
         if sess.status not in (STATUS_RECEIVING, STATUS_FAILED):
             raise RuntimeError(f"session {session_id} is {sess.status}; cannot accept chunks")
-        if chunk_index > sess.expected_count and sess.expected_count > 0:
+        if len(payload) > MAX_CHUNK_BYTES:
+            raise ValueError(f"chunk is over {MAX_CHUNK_BYTES} bytes")
+        if chunk_index > sess.expected_count:
             raise ValueError(
                 f"chunk_index {chunk_index} exceeds expected_count {sess.expected_count}"
             )
@@ -2248,6 +2259,8 @@ class Storage:
         session_dir.mkdir(parents=True, exist_ok=True)
         chunks_dir = self.chunks_dir(session_id)
 
+        if sess.expected_count < 1:
+            raise ValueError("a session needs at least one chunk")
         chunk_files: list[Path] = []
         for n in range(1, sess.expected_count + 1):
             p = self.chunk_path(session_id, n)
