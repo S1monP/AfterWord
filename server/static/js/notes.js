@@ -136,7 +136,7 @@
         var first = data.body_md.split("\n").filter(function (l) { return l.trim() && l.trim()[0] !== "#"; })[0] || "No text yet";
         row.querySelector("[data-row-first]").textContent = first.replace(/^[-*]\s(\[[ x]\]\s)?/, "");
       }
-    }).catch(function (err) { setSaved("Not saved: " + (err.message || "error")); })
+    }).catch(function (err) { setSaved(err.status === 401 ? "Not saved: log in again" : "Not saved: " + (err.message || "error")); })
       .then(function () { saving = false; if (again) { again = false; save(); } });
   }
   // The title box grows with its text (long titles wrap).

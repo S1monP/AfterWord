@@ -231,6 +231,11 @@
           {% endif %}
         </section>
       </div>
+    {% elif missing %}
+      <div class="empty reader__empty">
+        <span class="empty__title">That {{ noun }} is not here</span>
+        <p>It was deleted, moved to another page, or the link is wrong. Pick one from the list.</p>
+      </div>
     {% else %}
       <div class="empty reader__empty">
         <span class="empty__title">Nothing to show yet</span>

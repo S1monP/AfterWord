@@ -476,10 +476,13 @@ class MeetingsUiTests(LRTestCase):
         self.assertIn("No meetings yet", body)
         self.assertIn("Nothing to show yet", body)
 
-    def test_unknown_meeting_opens_the_newest(self):
+    def test_unknown_meeting_says_it_is_not_here(self):
         sid = _seed_session(self, status="done", kind="meeting")
         body = self.client.get("/meetings?session=nope").get_data(as_text=True)
-        self.assertIn(f'data-reader="{sid}"', body)
+        self.assertNotIn(f'data-reader="{sid}"', body)
+        self.assertIn("That meeting is not here", body)
+        # Without a session, the newest opens as before.
+        self.assertIn(f'data-reader="{sid}"', self.client.get("/meetings").get_data(as_text=True))
 
 
 class CoursesSettingsUiTests(LRTestCase):
@@ -818,3 +821,11 @@ class ExportTimesTests(LRTestCase):
         self.assertIn("- Calendar: Office hours (2026-07-21 14:00)", md)
         self.assertNotIn("UTC", md)
         self.assertIsNotNone(store.get_session(sid))
+
+
+class MissingRecordingTests(LRTestCase):
+    def test_an_unknown_session_link_says_so_instead_of_opening_another(self):
+        sid = _seed_session(self, status="done", kind="lecture")
+        body = self.client.get("/lectures?session=ab12_nosuchthing").get_data(as_text=True)
+        self.assertIn("That lecture is not here", body)
+        self.assertNotIn(f'data-reader="{sid}"', body)

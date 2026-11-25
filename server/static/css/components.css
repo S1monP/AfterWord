@@ -153,6 +153,9 @@ select.field { padding-right: 28px; }
   background: var(--text); color: var(--bg); font-size: 13px; font-weight: 600; box-shadow: var(--shadow);
 }
 .toast button { padding: 4px 8px; color: var(--bg); font-weight: 700; text-decoration: underline; }
+/* Stays until dealt with (an expired login), above the passing toasts. */
+.toast--sticky { z-index: 91; bottom: 72px; background: var(--danger); color: var(--bg); }
+.toast--sticky .link { padding: 4px 8px; color: var(--bg); font-weight: 700; text-decoration: underline; white-space: nowrap; }
 
 /* --- Phone ---------------------------------------------------------- */
 @media (max-width: 899px) {

@@ -21,15 +21,33 @@
       headers: body === undefined ? {} : { "Content-Type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     }).then(function (r) {
+      if (r.status === 401) AW.loginExpired();
       return r.json().catch(function () { return {}; }).then(function (data) {
         if (!r.ok) {
-          var err = new Error(data.detail || data.error || ("HTTP " + r.status));
+          var err = new Error(r.status === 401 ? "Your login has expired" : (data.detail || data.error || ("HTTP " + r.status)));
           err.status = r.status; err.data = data;
           throw err;
         }
         return data;
       });
     });
+  };
+
+  // A bar that stays until the user logs in again: the login opens in a
+  // new tab, so nothing typed on this page is lost.
+  AW.loginExpired = function () {
+    if (document.querySelector("[data-login-expired]")) return;
+    var bar = document.createElement("div");
+    bar.className = "toast toast--sticky";
+    bar.setAttribute("role", "alert");
+    bar.setAttribute("data-login-expired", "");
+    bar.innerHTML = "<span>Your login has expired. Nothing more is saved until you log in again.</span>";
+    var link = document.createElement("a");
+    link.href = "/login"; link.target = "_blank"; link.rel = "noopener";
+    link.className = "link"; link.textContent = "Log in";
+    link.addEventListener("click", function () { setTimeout(function () { bar.remove(); }, 1500); });
+    bar.appendChild(link);
+    document.body.appendChild(bar);
   };
 
   /* --- Icons used by scripts (same paths as templates/_icons.html) --- */
@@ -50,6 +68,25 @@
 
   /* --- Toast ---------------------------------------------------------- */
   var toastEl = null, toastTimer = null;
+  document.addEventListener("keydown", function (e) {
+    if (e.key !== "Tab") return;
+    var dialogs = Array.prototype.filter.call(
+      document.querySelectorAll('[aria-modal="true"]'),
+      function (el) { return !el.closest("[hidden]"); }
+    );
+    var dialog = dialogs[dialogs.length - 1];
+    if (!dialog) return;
+    var items = Array.prototype.filter.call(
+      dialog.querySelectorAll('a[href], button, input, select, textarea, [tabindex]:not([tabindex="-1"])'),
+      function (el) { return !el.disabled && !el.hidden && el.offsetParent !== null; }
+    );
+    if (!items.length) return;
+    var first = items[0], last = items[items.length - 1];
+    if (!dialog.contains(document.activeElement)) { e.preventDefault(); first.focus(); }
+    else if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+    else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+  });
+
   AW.toast = function (text, opts) {
     opts = opts || {};
     if (toastEl) toastEl.remove();

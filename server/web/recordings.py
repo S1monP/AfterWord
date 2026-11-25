@@ -256,9 +256,11 @@ def page_context(page: str, selected_id: str, mode: str) -> dict[str, Any]:
     listing = Listing(page)
     selected = None
     auto = False
+    missing = False
     if selected_id:
         selected = listing.store.get_session(selected_id)
-    if selected is None and listing.sessions:
+        missing = selected is None
+    if selected is None and listing.sessions and not missing:
         # Desktop opens the newest; on the phone the list shows instead.
         selected = max(listing.sessions, key=lambda s: s.started_at or "")
         auto = True
@@ -273,5 +275,6 @@ def page_context(page: str, selected_id: str, mode: str) -> dict[str, Any]:
         "reader": reader(listing, selected) if selected else None,
         "selected_id": selected.id if selected else "",
         "auto_selected": auto,
+        "missing": missing,
         "courses": listing.courses,
     }
