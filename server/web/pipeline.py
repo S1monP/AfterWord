@@ -41,9 +41,9 @@ _RETRYABLE_STATUSES = frozenset(
 # resets these to 'ready' and requeues them. 'failed' is deliberately
 # excluded — the failure may be a missing API key, which would loop
 # forever; failed sessions are retried manually via the /transcribe
-# endpoint. 'ready' sessions are swept too (a crash can strike in the
-# gap between stitch and pipeline start), but only when no transcript
-# artifact exists yet (i.e. the pipeline never got to persist one).
+# endpoint. 'ready' sessions are swept too: a crash can strike in the
+# gap between stitch and pipeline start, after a "Move to" reset, or
+# while a recording waits for an API key.
 _STRANDED_STATUSES = frozenset(
     {
         storage.STATUS_READY,
@@ -248,15 +248,10 @@ def sweep_stranded_sessions(app: Flask) -> list[str]:
         # the queue drains in recording order.
         if sess.status not in _STRANDED_STATUSES:
             continue
-        if sess.status == storage.STATUS_READY:
-            # Only when the pipeline never persisted anything:
-            # a ready session WITH a transcript artifact was reset
-            # by something else and will be handled deliberately.
-            try:
-                if store.get_artifact(sess.id, "transcript") is not None:
-                    continue
-            except Exception:  # pragma: no cover  (defensive)
-                pass
+        # A ready one is requeued too, with or without a transcript:
+        # it was stitched, re-sorted ("Move to") or waiting for a key
+        # when the server stopped. The worker resumes, so a stored
+        # transcript is not made again.
         try:
             if sess.status != storage.STATUS_READY:
                 store.set_status(
