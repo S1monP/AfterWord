@@ -897,3 +897,81 @@ class CalendarTimeMatchTests(LRTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoKeyTests(LRTestCase):
+    """Without API keys a recording waits, unprocessed and unsorted,
+    instead of being filed as Other with a placeholder transcript."""
+
+    def _run(self, sid, transcript_provider, text_provider):
+        return processing.run_post_finish_pipeline(
+            self.app.config["AFTERWORD_STORAGE"],
+            sid,
+            transcript_provider=transcript_provider,
+            classifier=text_provider,
+            llm_provider=text_provider,
+        )
+
+    def test_no_keys_leave_the_recording_waiting(self):
+        from services.llm import _NoOpProvider
+
+        sid = _make_ready_session(self)
+        result = self._run(sid, _NoOpProvider(), _NoOpProvider())
+        self.assertEqual(result["reason"], processing.REASON_NO_PROVIDER)
+        store = self.app.config["AFTERWORD_STORAGE"]
+        sess = store.get_session(sid)
+        self.assertEqual((sess.status, sess.kind), ("ready", None))
+        self.assertTrue(sess.waiting_for_key)
+        self.assertIsNone(store.get_artifact(sid, "transcript"))
+
+    def test_without_a_text_key_the_transcript_is_kept_and_the_rest_waits(self):
+        from services.llm import _NoOpProvider
+
+        sid = _make_ready_session(self)
+        transcriber = _StubTranscript("[00:01] Speaker 1: hello")
+        self._run(sid, transcriber, _NoOpProvider())
+        store = self.app.config["AFTERWORD_STORAGE"]
+        self.assertTrue(store.get_session(sid).waiting_for_key)
+        self.assertIsNone(store.get_session(sid).kind)
+        self.assertIn("hello", store.get_artifact(sid, "transcript")["content"])
+        # With the key, the boot sweep resumes it: no second transcription.
+        classifier = _StubClassifier("lecture", 0.9)
+        processing.run_post_finish_pipeline(
+            store,
+            sid,
+            transcript_provider=transcriber,
+            classifier=classifier,
+            llm_provider=classifier,
+            resume=True,
+        )
+        self.assertEqual(len(transcriber.calls), 1)
+        sess = store.get_session(sid)
+        self.assertEqual((sess.status, sess.kind, sess.kind_source), ("done", "lecture", "ai"))
+
+    def test_recordings_processed_without_a_key_wait_again_at_start(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        sid = _make_ready_session(self)
+        store.add_artifact(sid, "transcript", "[no transcript - no LLM provider configured]")
+        store.add_artifact(sid, "summary", '{"text": "[no summary - no LLM provider configured]"}')
+        store.set_kind(sid, "other", confidence=0.0)
+        store.update_status(sid, "transcribing")
+        store.update_status(sid, "done")
+        kept = _make_ready_session(self)
+        store.add_artifact(kept, "transcript", "a real transcript")
+
+        self.assertEqual(processing.reset_placeholder_sessions(store), [sid])
+        sess = store.get_session(sid)
+        self.assertEqual((sess.status, sess.kind), ("ready", None))
+        self.assertTrue(sess.waiting_for_key)
+        self.assertIsNone(store.get_artifact(sid, "transcript"))
+        self.assertIsNone(store.get_artifact(sid, "summary"))
+        self.assertIsNotNone(store.get_artifact(kept, "transcript"))
+
+    def test_the_reader_says_it_is_waiting(self):
+        from services.llm import _NoOpProvider
+
+        sid = _make_ready_session(self)
+        self._run(sid, _NoOpProvider(), _NoOpProvider())
+        body = self.client.get(f"/other?session={sid}").get_data(as_text=True)
+        self.assertIn("Waiting for an API key", body)
+        self.assertNotIn('data-processing="1"', body)

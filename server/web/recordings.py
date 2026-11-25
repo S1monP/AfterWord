@@ -23,7 +23,7 @@ from web.common import (
     rec_title,
     recording_url,
 )
-from web.home import PROCESSING
+from web.home import PROCESSING, is_processing
 
 # Which recordings each page lists.
 PAGES: dict[str, dict[str, Any]] = {
@@ -57,6 +57,8 @@ def _status(sess) -> tuple[str, str]:
         return "Uploading", "st-busy"
     if sess.status == storage.STATUS_FAILED:
         return "Failed", "st-bad"
+    if sess.waiting_for_key:
+        return "Waiting for an API key", "st-later"
     if sess.status in (
         storage.STATUS_STITCHING,
         storage.STATUS_READY,
@@ -216,7 +218,7 @@ def reader(listing: Listing, sess) -> dict[str, Any]:
         chip = {"meeting": "Meeting", "voice_memo": "Voice memo"}.get(kind, "Recording")
         if row["course"]:
             chip = f"{row['course']} · {chip}"
-    processing = sess.status in PROCESSING or sess.status == storage.STATUS_RECEIVING
+    processing = is_processing(sess) or sess.status == storage.STATUS_RECEIVING
     return {
         "sess": sess,
         "row": row,
@@ -229,6 +231,7 @@ def reader(listing: Listing, sess) -> dict[str, Any]:
         "points_label": "Decisions" if kind == "meeting" else "Key points",
         "processing": processing,
         "failed": sess.status == storage.STATUS_FAILED,
+        "waiting_for_key": sess.waiting_for_key,
         "no_speech": sess.status == storage.STATUS_DONE and sess.status_detail == NO_SPEECH_DETAIL,
         "note": (sess.status_detail or "").capitalize()
         if sess.status == storage.STATUS_DONE and not summary

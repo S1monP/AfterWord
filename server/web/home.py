@@ -41,6 +41,14 @@ PROCESSING = frozenset(
     }
 )
 RECENT_LIMIT = 12
+
+
+def is_processing(sess) -> bool:
+    """The AI is working on it (or about to): not one that waits for an
+    API key, which nothing will process until the key is set."""
+    return sess.status in PROCESSING and not sess.waiting_for_key
+
+
 DAY_START, DAY_END = 8, 19  # the Today timeline, widened to fit events
 
 
@@ -100,6 +108,8 @@ def _event_status(ctx: _Ctx, ev) -> tuple[str, str, str | None]:
             return "Summary ready", "st-ok", url
         if sess.status == storage.STATUS_FAILED:
             return "Processing failed", "st-bad", url
+        if sess.waiting_for_key:
+            return "Waiting for an API key", "st-later", url
         return "Summarising", "st-busy", url
     start = timeutil.to_local(ev.starts_at)
     end = (
@@ -272,10 +282,14 @@ def _gist(ctx: _Ctx, sess) -> str:
         words = " ".join(line["text"] for line in lines[:3])
         if sess.kind == "voice_memo":
             return "“" + _first_sentence(words, 140) + "”"
-        if sess.status in PROCESSING:
+        if sess.waiting_for_key:
+            return "Transcribed; the summary waits for an API key."
+        if is_processing(sess):
             return "The transcript is ready and searchable; the summary follows in a minute."
         return _first_sentence(words)
-    if sess.status in PROCESSING:
+    if sess.waiting_for_key:
+        return "Waiting for an API key."
+    if is_processing(sess):
         return "Being transcribed."
     return ""
 
@@ -292,7 +306,7 @@ def _recording_item(ctx: _Ctx, sess) -> dict[str, Any]:
             ],
         )
     )
-    processing = sess.status in PROCESSING
+    processing = is_processing(sess)
     failed = sess.status == storage.STATUS_FAILED
     filed_tasks, _ = ctx.store.filed_from(sess.id)
     filed = [
@@ -481,7 +495,7 @@ def home_context(week_offset: int = 0) -> dict[str, Any]:
     ctx = _Ctx()
     deadlines, deadline_total = _deadlines(ctx)
     todos, open_todos = _todos(ctx)
-    processing = sum(1 for s in ctx.store.list_sessions() if s.status in PROCESSING)
+    processing = sum(1 for s in ctx.store.list_sessions() if is_processing(s))
     return {
         "now": ctx.now,
         "date_label": f"{ctx.now:%A} {ctx.now.day} {ctx.now:%B}",

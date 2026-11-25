@@ -62,15 +62,18 @@ class DeviceFlowTests(LRTestCase):
         self.assertEqual(len(listed), 1)
         self.assertEqual(listed[0]["title"], "CS101 Lecture 1")
 
-        # 4) finish → pipeline runs end-to-end → status='done'
+        # 4) finish → stitched; with no API keys (the test config) the
+        # recording waits, unprocessed and unsorted, for a key.
         r = self.client.post("/api/v1/sessions/abcdef1234567890/finish")
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         body = r.get_json()
         self.assertTrue(body["ok"])
-        self.assertEqual(body["session"]["status"], "done")
-        # No-op classifier returns 'other' (low confidence).
-        self.assertEqual(body["session"]["kind"], "other")
+        self.assertEqual(body["session"]["status"], "ready")
+        self.assertTrue(body["session"]["waiting_for_key"])
+        self.assertIsNone(body["session"]["kind"])
         self.assertIsNotNone(body["session"]["full_audio_url"])
+        store = self.app.config["AFTERWORD_STORAGE"]
+        self.assertIsNone(store.get_artifact("abcdef1234567890", "transcript"))
 
     def test_finish_with_missing_chunks_returns_409(self) -> None:
         self.client.post(
@@ -728,6 +731,10 @@ class PipelineResilienceTests(LRTestCase):
     """Background FIFO worker, finish idempotency across restarts,
     and the boot sweep that recovers sessions stranded mid-pipeline."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        self.use_stub_ai()
+
     def _announce_and_fill(self, sid: str, n: int = 1) -> None:
         self.client.post(
             "/api/v1/sessions",
@@ -967,7 +974,10 @@ class SessionIdReuseTests(LRTestCase):
         self.assertEqual(self._upload(sid, first), 200)
         self.assertEqual(self.client.post(f"/api/v1/sessions/{sid}/finish").status_code, 200)
         store = self.app.config["AFTERWORD_STORAGE"]
-        store.update_status(sid, status, status_detail="x")
+        with store._tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET status = ?, status_detail = 'x' WHERE id = ?", (status, sid)
+            )
         return store.full_audio_path(sid).read_bytes()
 
     def test_a_different_recording_is_refused_whatever_the_status(self):

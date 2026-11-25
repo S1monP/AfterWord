@@ -24,6 +24,30 @@ from services import llm as _llm  # noqa: E402
 # AI-call retries (llm.RETRY_DELAYS) happen without waiting in tests.
 _llm._sleep = lambda _seconds: None
 
+
+class StubAI(_llm.LLMProvider):
+    """A working AI with fixed answers, for tests about what happens
+    around the AI (queue, sweep, uploads). The test config has no keys,
+    so without it recordings wait for one."""
+
+    name = "stub-ai"
+
+    def transcribe(self, audio_path):
+        return "[00:00] Speaker 1: hello"
+
+    def classify(self, transcript):
+        return _llm.Classification(kind="other", confidence=0.5)
+
+    def summarize(self, transcript, kind=None):
+        return _llm.Summary(text="A summary.", key_points=[])
+
+    def extract(self, transcript, kind, recorded_at=None):
+        return []
+
+    def suggest_title(self, transcript):
+        return ""
+
+
 # Real ffmpeg when the host has one (uploads are transcoded to AAC at
 # ingest now, so upload/stitch tests need it); a dummy path otherwise,
 # with skipUnless(HAS_FFMPEG) guarding the tests that require it.
@@ -77,6 +101,11 @@ class LRTestCase(unittest.TestCase):
                 time.sleep(0.05)
 
     # --- helpers ---------------------------------------------------------
+
+    def use_stub_ai(self) -> None:
+        """Process recordings with :class:`StubAI` instead of waiting
+        for an API key."""
+        self.app.config["AFTERWORD_LLM_PROVIDERS"] = {"transcript": StubAI(), "text": StubAI()}
 
     def make_wav(self, payload: bytes = b"\x00\x00\x00\x00" * 64) -> bytes:
         return storage.make_wav_bytes(22050, 1, 32, payload)

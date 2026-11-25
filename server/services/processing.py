@@ -49,9 +49,14 @@ from storage import (
     STATUS_SUMMARISING,
     STATUS_TRANSCRIBED,
     STATUS_TRANSCRIBING,
+    WAITING_FOR_KEY,
     Storage,
     title_is_placeholder,
 )
+
+#: What the no-key provider used to store as a transcript and summary;
+#: such recordings are put back to wait (reset_placeholder_sessions).
+_PLACEHOLDER_TRANSCRIPT = "[no transcript - no LLM provider configured]"
 
 # Why the pipeline stopped. Used to label the ``failed`` status so the
 # UI can distinguish "transcription failed" from "classification failed"
@@ -63,6 +68,7 @@ REASON_EXTRACT_FAILED = "extract_failed"
 REASON_NO_AUDIO = "no_audio"
 REASON_NO_TRANSCRIPT = "no_transcript"
 REASON_NOT_READY = "not_ready"
+REASON_NO_PROVIDER = "no_provider"
 
 #: ``status_detail`` of a session that finished with no speech in it.
 NO_SPEECH_DETAIL = "no speech detected"
@@ -247,6 +253,9 @@ def run_post_finish_pipeline(
         ):
             resume_transcript = existing["content"]
 
+    if resume_transcript is None and not _configured(transcript_provider):
+        return _wait_for_key(storage, session_id)
+
     try:
         _set_status(storage, session_id, STATUS_TRANSCRIBING)
     except _PipelineError as exc:
@@ -341,6 +350,10 @@ def run_post_finish_pipeline(
             "bad_transition",
             str(exc),
         )
+    # Without a text model nothing more can be done: the transcript is
+    # kept, and the rest runs once the key is set.
+    if not (_configured(classifier) and _configured(llm_provider)):
+        return _wait_for_key(storage, session_id)
 
     # 5. Classify — unless the kind is already known. The calendar
     # time-match (step 0) sets kind/course/title from the matched
@@ -391,6 +404,7 @@ def run_post_finish_pipeline(
                 session_id,
                 kind,
                 confidence=confidence,
+                source="ai",
             )
         except _PipelineError as exc:
             return _mark_failed(
@@ -593,7 +607,8 @@ def run_post_finish_pipeline(
         if filed and _safe_to_delete_command(storage, session_id, transcript, confidence):
             deleted = storage.delete_session(session_id)
         else:
-            storage.set_kind(session_id, "other", confidence=confidence)
+            source = sess_now.kind_source if kind_already_set else "ai"
+            storage.set_kind(session_id, "other", confidence=confidence, source=source)
 
     return {
         "ok": True,
@@ -604,6 +619,37 @@ def run_post_finish_pipeline(
         "extracted_items": len(items),
         "deleted": deleted,
     }
+
+
+def _configured(provider: LLMProvider | None) -> bool:
+    """False for the no-key provider (and a missing one)."""
+    return provider is not None and getattr(provider, "configured", True)
+
+
+def _wait_for_key(storage: Storage, session_id: str) -> dict:
+    """Leave a recording ``ready`` with :data:`WAITING_FOR_KEY`: no
+    placeholder transcript, no kind. The boot sweep requeues it, so it
+    is processed at the first start with the key set."""
+    storage.update_status(session_id, STATUS_READY, status_detail=WAITING_FOR_KEY)
+    return {"ok": False, "reason": REASON_NO_PROVIDER, "detail": WAITING_FOR_KEY}
+
+
+def reset_placeholder_sessions(storage: Storage) -> list[str]:
+    """Put recordings processed without a key before this was fixed
+    back to wait: drop the placeholder transcript and summary, and the
+    "other" kind the no-key classifier gave them (confidence 0). Their
+    kinds set by hand or by the calendar stay. Returns their ids."""
+    reset = []
+    for sess in storage.list_sessions():
+        transcript = storage.get_artifact(sess.id, "transcript")
+        if not transcript or (transcript.get("content") or "").strip() != _PLACEHOLDER_TRANSCRIPT:
+            continue
+        storage.delete_artifacts(sess.id, "transcript", "summary", "extraction")
+        if sess.kind == "other" and not sess.kind_confidence and sess.kind_source is None:
+            storage.set_kind(sess.id, None)
+        storage.update_status(sess.id, STATUS_READY, status_detail=WAITING_FOR_KEY)
+        reset.append(sess.id)
+    return reset
 
 
 def recording_seconds(storage: Storage, session_id: str) -> float | None:
@@ -750,7 +796,7 @@ def _time_match_session(storage: Storage, session_id: str) -> bool:
             return False
         event, score = found
         if event.kind in storage.RECORDING_KINDS:
-            storage.set_kind(session_id, event.kind, confidence=1.0)
+            storage.set_kind(session_id, event.kind, confidence=1.0, source="calendar")
         if event.course_id:
             try:
                 storage.set_session_course(session_id, event.course_id)

@@ -71,6 +71,7 @@ class ClassificationService:
             session_id,
             kind,
             confidence=1.0,
+            source="user",
         )
 
     # -- LLM classify (stub) ---------------------------------------------

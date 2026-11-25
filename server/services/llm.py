@@ -227,25 +227,24 @@ class LLMProvider:
         return ""
 
 
+LLMProvider.configured = True  # a real provider, with a key
+
+
 class _NoOpProvider(LLMProvider):
-    """Returned when no API keys are configured.
+    """Returned when no API key is configured.
 
-    Returns **stub data** rather than raising so the pipeline
-    can complete end-to-end without an LLM. The session ends
-    at ``status='done'`` with an empty transcript and a
-    low-confidence ``other`` kind; the user can later re-run
-    the pipeline after setting keys via the ``/transcribe``
-    endpoint. This is intentionally different from a real
-    LLM failure: a missing key is a configuration issue, not
-    a runtime error, so it shouldn't mark the session
-    ``failed``.
-
-    The base ``LLMProvider`` surface (summarize, extract) still
-    raises :class:`LLMConfigError` because those endpoints
-    don't have a sensible "no-op" shape.
+    ``configured`` is False, so the pipeline does not call it: a
+    recording waits (``ready``, :data:`storage.WAITING_FOR_KEY`) with
+    no placeholder transcript and no kind, and is processed once the
+    key is set. A missing key is a configuration issue, not a runtime
+    error, so it never marks a recording ``failed``. The stub answers
+    below remain for direct callers.
     """
 
     name = "noop"
+    #: No key: the pipeline leaves recordings waiting instead of
+    #: storing this provider's placeholders (services.processing).
+    configured = False
 
     def transcribe(self, audio_path: Path) -> str:
         # Return a short placeholder so the pipeline's

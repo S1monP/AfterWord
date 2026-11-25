@@ -476,6 +476,7 @@ def api_classify_session(session_id: str) -> Any:
         session_id,
         kind,
         confidence=confidence,
+        source="ai",
     )
     return jsonify(
         {

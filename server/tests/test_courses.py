@@ -523,6 +523,10 @@ if __name__ == "__main__":
 
 
 class OtherUiTests(LRTestCase):
+    def setUp(self):
+        super().setUp()
+        self.use_stub_ai()
+
     def _finished(self, kind, status="done", detail=None):
         sid = _seed_session(self, status=status, kind=kind)
         store = self.app.config["AFTERWORD_STORAGE"]

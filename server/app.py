@@ -28,6 +28,7 @@ import services.courses
 import services.events
 import services.llm
 import services.notes
+import services.processing
 import services.tasks
 import storage
 import web
@@ -147,6 +148,11 @@ def create_app(config: config_mod.Config | None = None) -> Flask:
     _start_pipeline_worker(app)
     calendar_feeds.start_scheduler(app)
     try:
+        # Recordings once "processed" without a key wait again, so the
+        # sweep below picks them up when the key is set.
+        reset = services.processing.reset_placeholder_sessions(app.config["AFTERWORD_STORAGE"])
+        if reset:
+            log.info("%d recording(s) processed without an API key are waiting again", len(reset))
         sweep_stranded_sessions(app)
     except Exception:  # pragma: no cover
         log.exception("boot sweep failed")

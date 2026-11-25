@@ -75,6 +75,10 @@ class UploadPageTests(LRTestCase):
 class WavUploadTests(LRTestCase):
     """A WAV upload is transcoded to canonical AAC at ingest."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        self.use_stub_ai()
+
     @skip_without_ffmpeg
     def test_wav_upload_transcoded_to_aac(self) -> None:
         wav = _make_wav_bytes()
@@ -211,6 +215,10 @@ class NonCanonicalUploadTests(LRTestCase):
     """Non-AAC uploads need ffmpeg; the 503 path is tested by
     pointing the app at a nonexistent binary explicitly (conftest
     uses the real ffmpeg when one is installed)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.use_stub_ai()
 
     def test_upload_without_ffmpeg_returns_503(self) -> None:
         from dataclasses import replace

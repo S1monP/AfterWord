@@ -114,6 +114,8 @@
           </div>
           <button type="button" class="btn" data-retry="{{ s.id }}">{{ icon("retry", 15) }}Retry</button>
         </div>
+      {% elif reader.waiting_for_key %}
+        <div class="notice reader__notice"><div><span class="notice__title">Waiting for an API key</span>No AI key is set, so this recording has not been processed yet. Set <code>AFTERWORD_TRANSCRIPTION_API_KEY</code> and <code>AFTERWORD_TEXT_API_KEY</code> and restart the server; it is processed then.</div></div>
       {% elif reader.no_speech %}
         <div class="notice reader__notice"><div><span class="notice__title">No speech detected</span>The recording seems to be silence, or too quiet to transcribe. Play it to check; if it's empty, delete it from the actions menu.</div></div>
       {% elif s.status == "receiving" %}

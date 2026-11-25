@@ -66,6 +66,15 @@ STATUS_EXTRACTING = "extracting"
 STATUS_DONE = "done"
 STATUS_FAILED = "failed"
 
+#: ``status_detail`` of a ``ready`` recording that cannot be processed
+#: because an AI key is not set; it is processed once the key is there
+#: (the boot sweep requeues it).
+WAITING_FOR_KEY = "waiting for an API key"
+
+#: Who set a recording's kind: the AI classifier, a matched calendar
+#: event, or the user. NULL (older rows) means unknown.
+KIND_SOURCES = frozenset({"ai", "calendar", "user"})
+
 ALL_STATUSES: tuple[str, ...] = (
     STATUS_RECEIVING,
     STATUS_STITCHING,
@@ -446,6 +455,8 @@ SCHEMA_ALTERS: tuple[str, ...] = (
     # sessions: length of the stitched audio in seconds, measured once
     # (by decoding) so pages and the pipeline don't probe the file.
     "ALTER TABLE sessions ADD COLUMN duration_s REAL",
+    # sessions: who set the kind ('ai' | 'calendar' | 'user').
+    "ALTER TABLE sessions ADD COLUMN kind_source TEXT",
     # events: an all-day entry (a date, not a time). Stored as local
     # noon to 23:59:59 of its days; never matched to recordings.
     "ALTER TABLE events ADD COLUMN all_day INTEGER NOT NULL DEFAULT 0",
@@ -597,6 +608,13 @@ class Session:
     title_source: str | None = None
     # Length of the stitched audio in seconds; None until measured.
     duration_s: float | None = None
+    # Who set ``kind`` (KIND_SOURCES), None when unknown.
+    kind_source: str | None = None
+
+    @property
+    def waiting_for_key(self) -> bool:
+        """Ready, but not processed because an AI key is missing."""
+        return self.status == STATUS_READY and self.status_detail == WAITING_FOR_KEY
 
     def to_api_dict(self) -> dict[str, Any]:
         return {
@@ -614,7 +632,6 @@ class Session:
             "channels": self.channels,
             "bits_per_sample": self.bits_per_sample,
             "full_audio_size": self.full_audio_size,
-            "duration_s": self.duration_s,
             "full_audio_url": (
                 f"/api/v1/sessions/{self.id}/audio"
                 if self.status
@@ -633,6 +650,9 @@ class Session:
             "kind": self.kind,
             "kind_confidence": self.kind_confidence,
             "kind_set_at": self.kind_set_at,
+            "kind_source": self.kind_source,
+            "duration_s": self.duration_s,
+            "waiting_for_key": self.waiting_for_key,
         }
 
 
@@ -1143,6 +1163,7 @@ class Storage:
             kind_set_at=row["kind_set_at"] if "kind_set_at" in row.keys() else None,
             title_source=(row["title_source"] if "title_source" in row.keys() else None),
             duration_s=row["duration_s"] if "duration_s" in row.keys() else None,
+            kind_source=row["kind_source"] if "kind_source" in row.keys() else None,
         )
 
     def set_duration(self, session_id: str, seconds: float | None) -> None:
@@ -1258,13 +1279,17 @@ class Storage:
         kind: str | None,
         *,
         confidence: float | None = None,
+        source: str | None = None,
     ) -> Session:
         """Set the recording's kind (or clear it with ``None``).
 
-        The caller can supply a confidence (e.g. an LLM-assigned score).
-        A user manually setting a kind passes ``confidence=1.0`` implicitly
-        by leaving the default — the API layer normalises that.
+        The caller can supply a confidence (e.g. an LLM-assigned score)
+        and who set it (``source``, one of :data:`KIND_SOURCES`). A user
+        manually setting a kind passes ``confidence=1.0`` implicitly by
+        leaving the default — the API layer normalises that.
         """
+        if source is not None and source not in KIND_SOURCES:
+            raise ValueError(f"unknown kind source: {source!r}")
         if kind is not None and kind not in self.RECORDING_KINDS:
             raise ValueError(
                 f"unknown kind: {kind!r}; expected one of {sorted(self.RECORDING_KINDS)} or None"
@@ -1277,16 +1302,17 @@ class Storage:
         # confidence on its own.
         if kind is None:
             confidence = None
+            source = None
         now = now_iso()
         with self._tx() as conn:
             conn.execute(
                 """
                 UPDATE sessions
-                SET kind = ?, kind_confidence = ?, kind_set_at = ?,
-                    updated_at = ?
+                SET kind = ?, kind_confidence = ?, kind_source = ?,
+                    kind_set_at = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (kind, confidence, now, now, session_id),
+                (kind, confidence, source, now, now, session_id),
             )
         self._write_meta_json(session_id)
         sess = self.get_session(session_id)

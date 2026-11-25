@@ -94,7 +94,7 @@ def set_kind_by_hand(
     before = store.get_session(session_id)
     if confidence is None and kind is not None:
         confidence = 1.0
-    sess = store.set_kind(session_id, kind, confidence=confidence)
+    sess = store.set_kind(session_id, kind, confidence=confidence, source="user")
     if before is not None and before.kind == "voice_memo" and kind != "voice_memo":
         # Moved away from Notes: the memo's note goes (it was the memo).
         note = store.note_for_recording(session_id)
