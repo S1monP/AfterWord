@@ -457,6 +457,10 @@ SCHEMA_ALTERS: tuple[str, ...] = (
     "ALTER TABLE sessions ADD COLUMN duration_s REAL",
     # sessions: who set the kind ('ai' | 'calendar' | 'user').
     "ALTER TABLE sessions ADD COLUMN kind_source TEXT",
+    # sessions: automatic retries of a failed pipeline (how many were
+    # scheduled, and when the next one is due; NULL = none).
+    "ALTER TABLE sessions ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE sessions ADD COLUMN retry_at TEXT",
     # events: an all-day entry (a date, not a time). Stored as local
     # noon to 23:59:59 of its days; never matched to recordings.
     "ALTER TABLE events ADD COLUMN all_day INTEGER NOT NULL DEFAULT 0",
@@ -610,6 +614,10 @@ class Session:
     duration_s: float | None = None
     # Who set ``kind`` (KIND_SOURCES), None when unknown.
     kind_source: str | None = None
+    # Automatic retries after a failure: how many were scheduled, and
+    # when the next one runs (None: no more).
+    retry_count: int = 0
+    retry_at: str | None = None
 
     @property
     def waiting_for_key(self) -> bool:
@@ -653,6 +661,7 @@ class Session:
             "kind_source": self.kind_source,
             "duration_s": self.duration_s,
             "waiting_for_key": self.waiting_for_key,
+            "retry_at": self.retry_at,
         }
 
 
@@ -1164,7 +1173,27 @@ class Storage:
             title_source=(row["title_source"] if "title_source" in row.keys() else None),
             duration_s=row["duration_s"] if "duration_s" in row.keys() else None,
             kind_source=row["kind_source"] if "kind_source" in row.keys() else None,
+            retry_count=row["retry_count"] if "retry_count" in row.keys() else 0,
+            retry_at=row["retry_at"] if "retry_at" in row.keys() else None,
         )
+
+    def set_retry(self, session_id: str, *, count: int, at: str | None) -> None:
+        """Record the automatic retries of a failed pipeline."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET retry_count = ?, retry_at = ? WHERE id = ?",
+                (count, at, session_id),
+            )
+
+    def due_retries(self, now: str) -> list[str]:
+        """Failed sessions whose automatic retry is due, oldest first."""
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id FROM sessions WHERE status = ? AND retry_at IS NOT NULL "
+                "AND retry_at <= ? ORDER BY retry_at",
+                (STATUS_FAILED, now),
+            ).fetchall()
+        return [r["id"] for r in rows]
 
     def set_duration(self, session_id: str, seconds: float | None) -> None:
         """Record the stitched audio's length (None forgets it)."""
@@ -1239,6 +1268,13 @@ class Storage:
                 """,
                 (status, status_detail, finished_at, now, session_id),
             )
+            if status == STATUS_DONE:
+                # Finished: no retry pending, and a later failure
+                # gets its automatic retries again.
+                conn.execute(
+                    "UPDATE sessions SET retry_count = 0, retry_at = NULL WHERE id = ?",
+                    (session_id,),
+                )
         self._write_meta_json(session_id)
 
     # Convenience alias for callers that prefer the shorter name.

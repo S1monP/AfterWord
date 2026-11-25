@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+import time
 
 from flask import Flask
 
@@ -160,6 +161,8 @@ def reprocess(app: Flask, session_id: str, *, from_scratch: bool = False) -> dic
         sess = store.get_session(session_id)
         if sess is None:
             raise KeyError(session_id)
+        if sess.retry_at is not None:  # this run replaces the planned one
+            store.set_retry(session_id, count=sess.retry_count, at=None)
         if sess.status != storage.STATUS_READY:
             store.set_status(session_id, storage.STATUS_READY, status_detail=None)
         else:
@@ -185,6 +188,38 @@ def reprocess(app: Flask, session_id: str, *, from_scratch: bool = False) -> dic
         if not queued:
             with _PIPELINE_LOCK:
                 _PIPELINES_IN_FLIGHT.discard(session_id)
+
+
+def run_due_retries(app: Flask) -> list[str]:
+    """Queue the failed recordings whose automatic retry is due
+    (``processing.AUTO_RETRY_DELAYS``); returns their ids."""
+    store = app.config["AFTERWORD_STORAGE"]
+    started = []
+    for session_id in store.due_retries(storage.now_iso()):
+        try:
+            if reprocess(app, session_id) is not None:
+                started.append(session_id)
+        except (KeyError, ValueError):
+            log.warning("automatic retry of %s could not start", session_id)
+    if started:
+        log.info("automatic retry of %d failed recording(s)", len(started))
+    return started
+
+
+def _start_retry_ticker(app: Flask) -> threading.Thread:
+    """Check for due automatic retries every minute (daemon)."""
+
+    def _tick() -> None:
+        while True:
+            time.sleep(60)
+            try:
+                run_due_retries(app)
+            except Exception:  # pragma: no cover
+                log.exception("automatic retries failed")
+
+    t = threading.Thread(target=_tick, name="afterword-retry-ticker", daemon=True)
+    t.start()
+    return t
 
 
 def _start_pipeline_worker(app: Flask) -> threading.Thread:
@@ -238,8 +273,9 @@ def sweep_stranded_sessions(app: Flask) -> list[str]:
     worker with ``resume=True`` so already-persisted artifacts
     (transcript, summary) are not recomputed.
 
-    Sessions in ``failed`` are NOT auto-retried; see
-    ``_STRANDED_STATUSES``. Returns the requeued session ids.
+    Sessions in ``failed`` are not swept; they get their automatic
+    retries (:func:`run_due_retries`) and the Retry button. Returns
+    the requeued session ids.
     """
     store = app.config["AFTERWORD_STORAGE"]
     requeued: list[str] = []

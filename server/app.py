@@ -41,6 +41,7 @@ from web.pipeline import (  # noqa: F401
     _PIPELINES_IN_FLIGHT,
     _enqueue_pipeline,
     _start_pipeline_worker,
+    _start_retry_ticker,
     sweep_stranded_sessions,
 )
 
@@ -146,6 +147,7 @@ def create_app(config: config_mod.Config | None = None) -> Flask:
         not in ("0", "false", "no", "off"),
     )
     _start_pipeline_worker(app)
+    _start_retry_ticker(app)
     calendar_feeds.start_scheduler(app)
     try:
         # Recordings once "processed" without a key wait again, so the

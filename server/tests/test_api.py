@@ -1160,3 +1160,53 @@ class ReprocessTests(LRTestCase):
         self.assertEqual(store.get_session(sid).status, "done")
         self.assertIsNotNone(store.get_artifact(sid, "summary"))
         self.assertEqual(ai.transcribed, 1)
+
+
+class AutoRetryTests(LRTestCase):
+    """A recording that failed in an AI step is retried by itself after
+    10 minutes, then an hour, then left failed."""
+
+    def _failed(self):
+        ai = _CountingAI(fail_summary=True)
+        self.app.config["AFTERWORD_LLM_PROVIDERS"] = {"transcript": ai, "text": ai}
+        sid = "ab12_autoretry"
+        self.client.post("/api/v1/sessions", json={"id": sid, "expected_count": 1})
+        self.client.put(f"/api/v1/sessions/{sid}/chunks/1", data=self.make_wav(b"\x01" * 300))
+        self.client.post(f"/api/v1/sessions/{sid}/finish")
+        return sid, ai, self.app.config["AFTERWORD_STORAGE"]
+
+    def _make_due(self, store, sid):
+        with store._tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET retry_at = '2000-01-01T00:00:00Z' WHERE id = ?", (sid,)
+            )
+
+    def test_a_failure_plans_a_retry_that_then_runs(self):
+        from web.pipeline import run_due_retries
+
+        sid, ai, store = self._failed()
+        sess = store.get_session(sid)
+        self.assertEqual((sess.status, sess.retry_count), ("failed", 1))
+        self.assertIsNotNone(sess.retry_at)
+        self.assertEqual(run_due_retries(self.app), [])  # not due yet
+        self._make_due(store, sid)
+        self.assertEqual(run_due_retries(self.app), [sid])
+        sess = store.get_session(sid)
+        self.assertEqual((sess.status, sess.retry_count, sess.retry_at), ("done", 0, None))
+        self.assertEqual(ai.transcribed, 1)  # resumed, not transcribed again
+
+    def test_after_two_retries_it_is_left_failed(self):
+        from web.pipeline import run_due_retries
+
+        sid, ai, store = self._failed()
+        for _ in range(2):
+            ai.fail_summary = True
+            self._make_due(store, sid)
+            run_due_retries(self.app)
+        sess = store.get_session(sid)
+        self.assertEqual((sess.status, sess.retry_count, sess.retry_at), ("failed", 2, None))
+
+    def test_the_reader_says_when_it_is_tried_again(self):
+        sid, _, _ = self._failed()
+        body = self.client.get(f"/other?session={sid}").get_data(as_text=True)
+        self.assertIn("It is tried again by itself at", body)

@@ -232,12 +232,24 @@ def reader(listing: Listing, sess) -> dict[str, Any]:
         "processing": processing,
         "failed": sess.status == storage.STATUS_FAILED,
         "waiting_for_key": sess.waiting_for_key,
+        "retry_at": _retry_label(sess),
         "no_speech": sess.status == storage.STATUS_DONE and sess.status_detail == NO_SPEECH_DETAIL,
         "note": (sess.status_detail or "").capitalize()
         if sess.status == storage.STATUS_DONE and not summary
         else "",
         "status_detail": sess.status_detail or "",
     }
+
+
+def _retry_label(sess: storage.Session) -> str:
+    """When a failed recording is tried again by itself: "14:20", or
+    "Mon 14:20" on another day; "" when no retry is planned."""
+    if sess.status != storage.STATUS_FAILED or not sess.retry_at:
+        return ""
+    at = timeutil.to_local(sess.retry_at)
+    if at is None:
+        return ""
+    return f"{at:%H:%M}" if at.date() == timeutil.local_today() else f"{at:%a %H:%M}"
 
 
 def page_context(page: str, selected_id: str, mode: str) -> dict[str, Any]:

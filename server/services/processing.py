@@ -32,6 +32,7 @@ The providers are injectable for tests; see
 
 from __future__ import annotations
 
+import datetime as _dt
 import json
 import re
 import traceback
@@ -77,6 +78,20 @@ TRANSCRIPT_ONLY_KINDS = frozenset({"voice_memo"})
 #: Kinds that get no summary. A command recording ("add X to my
 #: calendar") still goes through extraction, so its request is filed.
 NO_SUMMARY_KINDS = TRANSCRIPT_ONLY_KINDS | {"command"}
+#: A failed recording is retried automatically after these waits
+#: (seconds), then left failed: most AI failures (rate limits, an
+#: outage) pass within the hour.
+AUTO_RETRY_DELAYS = (10 * 60, 60 * 60)
+#: Failures worth an automatic retry: the AI steps.
+_AUTO_RETRY_REASONS = frozenset(
+    {
+        REASON_TRANSCRIBE_FAILED,
+        REASON_CLASSIFY_FAILED,
+        REASON_SUMMARISE_FAILED,
+        REASON_EXTRACT_FAILED,
+    }
+)
+
 #: A request recording is only deleted once filed if it is this short
 #: and the label is this sure; anything else is kept (in Other), so a
 #: lecture the model mislabels can never lose its audio.
@@ -846,8 +861,23 @@ def _mark_failed(
             STATUS_FAILED,
             status_detail=detail,
         )
+        _schedule_retry(storage, session_id, reason)
     except Exception:  # pragma: no cover
         # If even the failed-state write fails, log it but don't
         # re-raise — the pipeline must always return.
         traceback.print_exc()
     return {"ok": False, "reason": reason, "detail": detail}
+
+
+def _schedule_retry(storage: Storage, session_id: str, reason: str) -> None:
+    """Plan the next automatic retry (``AUTO_RETRY_DELAYS``), if any is
+    left and the failure was in an AI step."""
+    sess = storage.get_session(session_id)
+    if sess is None:
+        return
+    count = sess.retry_count
+    if reason not in _AUTO_RETRY_REASONS or count >= len(AUTO_RETRY_DELAYS):
+        storage.set_retry(session_id, count=count, at=None)
+        return
+    due = timeutil.local_now() + _dt.timedelta(seconds=AUTO_RETRY_DELAYS[count])
+    storage.set_retry(session_id, count=count + 1, at=timeutil.fmt(due))
