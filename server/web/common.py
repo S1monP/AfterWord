@@ -259,10 +259,13 @@ def nav_context() -> dict[str, Any]:
     courses with their number of lectures."""
     store = current_app_storage()
     counts = {"lecture": 0, "meeting": 0, "voice_memo": 0, "other": 0}
+    failed = dict.fromkeys(counts, 0)
     by_course: dict[str, int] = {}
     for sess in store.list_sessions():
         key = sess.kind if sess.kind in KIND_PAGES else "other"
         counts[key] += 1
+        if sess.status == storage.STATUS_FAILED:
+            failed[key] += 1
         if sess.kind == "lecture" and sess.course_id:
             by_course[sess.course_id] = by_course.get(sess.course_id, 0) + 1
     _, note_total = current_app_notes_service().list(limit=1)
@@ -274,6 +277,9 @@ def nav_context() -> dict[str, Any]:
         "notes": note_total,
         "other": counts["other"],
         "todos": open_todos,
+        # Recordings the AI could not finish, per page, so a failure
+        # shows without opening every list.
+        "failed": failed,
         "courses": [{"course": c, "lectures": by_course.get(c.id, 0)} for c in courses],
     }
 

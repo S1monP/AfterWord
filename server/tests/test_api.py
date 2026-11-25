@@ -1210,3 +1210,22 @@ class AutoRetryTests(LRTestCase):
         sid, _, _ = self._failed()
         body = self.client.get(f"/other?session={sid}").get_data(as_text=True)
         self.assertIn("It is tried again by itself at", body)
+
+
+class FailedBadgeTests(LRTestCase):
+    def test_the_nav_counts_failed_recordings_per_page(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        store.upsert_session(
+            "ab12_failed",
+            title="x",
+            expected_count=1,
+            sample_rate=22050,
+            channels=1,
+            bits_per_sample=16,
+            started_at="2026-01-15T10:00:00Z",
+        )
+        store.set_kind("ab12_failed", "lecture", confidence=0.9, source="ai")
+        store.update_status("ab12_failed", "failed", status_detail="boom")
+        body = self.client.get("/").get_data(as_text=True)
+        self.assertIn('<span class="nav__alert">1 failed</span>', body)
+        self.assertIn("Lectures · 1 · 1 failed", body)

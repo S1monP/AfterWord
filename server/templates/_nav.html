@@ -5,12 +5,13 @@
 {% from "_icons.html" import icon, logo %}
 {% set ep = request.endpoint %}
 {% set is_home = ep == 'pages.ui_dashboard' %}
-{% macro item(endpoint, label, icon_name, count=None, cls='') -%}
+{% macro item(endpoint, label, icon_name, count=None, cls='', failed=0) -%}
   {% set current = ep == endpoint %}
   <a class="nav__item {{ cls }}" href="{{ url_for(endpoint) }}" {% if current %}aria-current="page"{% endif %}>
     {{ icon(icon_name, 19) }}<span class="nav__label">{{ label }}</span>
+    {% if failed %}<span class="nav__alert">{{ failed }} failed</span>{% endif %}
     {% if count is not none %}<span class="nav__count">{{ count }}</span>{% endif %}
-    <span class="nav__tip">{{ label }}{% if count is not none %} · {{ count }}{% endif %}</span>
+    <span class="nav__tip">{{ label }}{% if count is not none %} · {{ count }}{% endif %}{% if failed %} · {{ failed }} failed{% endif %}</span>
   </a>
 {%- endmacro %}
 {% macro theme_controls() -%}
@@ -45,10 +46,10 @@
   <button type="button" class="nav__searchfield" data-open-search>{{ icon("search", 19) }}Search everything</button>
 
   {% if nav %}
-    {{ item('pages.ui_lectures', 'Lectures', 'lecture', nav.lectures) }}
-    {{ item('pages.ui_meetings', 'Meetings', 'meeting', nav.meetings) }}
-    {{ item('pages.ui_notes', 'Notes', 'note', nav.notes) }}
-    {{ item('pages.ui_other', 'Other', 'other', nav.other) }}
+    {{ item('pages.ui_lectures', 'Lectures', 'lecture', nav.lectures, failed=nav.failed.lecture) }}
+    {{ item('pages.ui_meetings', 'Meetings', 'meeting', nav.meetings, failed=nav.failed.meeting) }}
+    {{ item('pages.ui_notes', 'Notes', 'note', nav.notes, failed=nav.failed.voice_memo) }}
+    {{ item('pages.ui_other', 'Other', 'other', nav.other, failed=nav.failed.other) }}
     {{ item('pages.ui_todos', 'To-dos', 'todo', nav.todos) }}
   {% else %}
     {{ item('pages.ui_lectures', 'Lectures', 'lecture') }}
