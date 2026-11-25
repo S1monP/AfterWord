@@ -213,16 +213,30 @@ def is_loopback(host: str) -> bool:
 def exposure_problem(cfg: Config) -> str:
     """Why the server must not start with ``cfg``, or "" when it may.
 
-    Listening beyond this machine (e.g. ``0.0.0.0``) without a web
-    password would leave every recording open to the network, so it
-    needs ``AFTERWORD_WEB_PASSWORD``, or ``AFTERWORD_ALLOW_OPEN=1`` as a
-    deliberate choice on a trusted network.
+    Listening beyond this machine (e.g. ``0.0.0.0``) needs both
+    ``AFTERWORD_WEB_PASSWORD`` (the pages and API) and
+    ``AFTERWORD_DEVICE_TOKEN`` (the upload endpoints: without it anyone
+    on the network can send recordings or fill the disk), or
+    ``AFTERWORD_ALLOW_OPEN=1`` as a deliberate choice on a trusted
+    network.
     """
-    if is_loopback(cfg.host) or cfg.web_password or cfg.allow_open:
+    if is_loopback(cfg.host) or cfg.allow_open:
+        return ""
+    missing = [
+        name
+        for name, value in (
+            ("AFTERWORD_WEB_PASSWORD", cfg.web_password),
+            ("AFTERWORD_DEVICE_TOKEN", cfg.device_token),
+        )
+        if not value
+    ]
+    if not missing:
         return ""
     return (
         f"AFTERWORD_HOST={cfg.host} makes the server reachable from other "
-        "devices, but AFTERWORD_WEB_PASSWORD is not set. Set a password, "
-        "use AFTERWORD_HOST=127.0.0.1, or set AFTERWORD_ALLOW_OPEN=1 to "
-        "run without a password on a network you trust."
+        f"devices, but {' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} "
+        "not set. Set "
+        + ("it" if len(missing) == 1 else "them")
+        + ", use AFTERWORD_HOST=127.0.0.1, or set AFTERWORD_ALLOW_OPEN=1 to "
+        "run open on a network you trust."
     )

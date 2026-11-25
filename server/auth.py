@@ -37,6 +37,8 @@ from flask import (
     url_for,
 )
 
+from config import is_loopback
+
 log = logging.getLogger(__name__)
 
 #: Endpoints the recorder calls. Token-checked; never behind the login.
@@ -68,11 +70,10 @@ def init_app(app: Flask) -> None:
     app.register_blueprint(bp)
     app.before_request(_guard)
     app.context_processor(lambda: {"auth_enabled": bool(cfg.web_password)})
-    if cfg.web_password and not cfg.device_token:
+    if not cfg.device_token and not is_loopback(cfg.host):
         log.warning(
-            "AFTERWORD_WEB_PASSWORD is set but AFTERWORD_DEVICE_TOKEN "
-            "is not; device uploads are open to anyone who can reach "
-            "the server."
+            "AFTERWORD_DEVICE_TOKEN is not set; device uploads are open to "
+            "anyone who can reach the server."
         )
 
 

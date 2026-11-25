@@ -186,8 +186,14 @@ class ExposureTests(unittest.TestCase):
             problem = config_mod.exposure_problem(self.cfg(host))
             self.assertIn("AFTERWORD_WEB_PASSWORD", problem, host)
 
-    def test_network_with_password_is_allowed(self) -> None:
-        self.assertEqual(config_mod.exposure_problem(self.cfg("0.0.0.0", web_password="pw")), "")
+    def test_network_with_password_and_device_token_is_allowed(self) -> None:
+        cfg = self.cfg("0.0.0.0", web_password="pw", device_token="device-secret-123")
+        self.assertEqual(config_mod.exposure_problem(cfg), "")
+
+    def test_network_with_a_password_but_no_device_token_is_refused(self) -> None:
+        problem = config_mod.exposure_problem(self.cfg("0.0.0.0", web_password="pw"))
+        self.assertIn("AFTERWORD_DEVICE_TOKEN", problem)
+        self.assertNotIn("AFTERWORD_WEB_PASSWORD", problem)
 
     def test_allow_open_is_an_explicit_opt_out(self) -> None:
         self.assertEqual(config_mod.exposure_problem(self.cfg("0.0.0.0", allow_open=True)), "")
