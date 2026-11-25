@@ -37,6 +37,7 @@
 .nav__count { margin-left: auto; font-family: var(--mono); font-size: 12px; color: var(--faint); }
 .nav__alert { margin-left: auto; font-size: 12px; font-weight: 600; color: var(--danger); white-space: nowrap; }
 .nav__alert + .nav__count { margin-left: 8px; }
+.nav__item--quiet { font-size: 13px; color: var(--faint); }
 .nav__item[aria-current="page"] .nav__count { color: var(--accent); }
 
 /* Which items show where (desktop only; the phone menu shows everything). */
@@ -49,7 +50,8 @@
   html:not([data-rail="open"]) .nav--rail .nav__label,
   html:not([data-rail="open"]) .nav--rail .nav__brand-name,
   html:not([data-rail="open"]) .nav--rail .nav__courses,
-  html:not([data-rail="open"]) .nav--rail .nav__theme { display: none; }
+  html:not([data-rail="open"]) .nav--rail .nav__theme,
+  html:not([data-rail="open"]) .nav--rail .nav__item--quiet { display: none; }
   /* A failure is a dot on the icon; the tooltip says how many. */
   html:not([data-rail="open"]) .nav--rail .nav__alert {
     position: absolute; top: 5px; left: 5px; width: 8px; height: 8px; margin: 0; border-radius: 50%;

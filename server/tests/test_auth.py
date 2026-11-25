@@ -5,9 +5,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from unittest import mock
 
-import auth
 from app import create_app
 from tests.conftest import LRTestCase
 
@@ -63,12 +61,6 @@ class DeviceTokenTests(_AuthCase):
 
 class WebLoginTests(_AuthCase):
     CFG = {"web_password": PASSWORD, "device_token": TOKEN}
-
-    def setUp(self) -> None:
-        super().setUp()
-        patcher = mock.patch.object(auth, "LOGIN_FAIL_DELAY_S", 0)
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
     def test_pages_redirect_to_login_and_api_says_401(self):
         resp = self.client.get("/calendar")
@@ -151,3 +143,55 @@ class SizeLimitTests(_AuthCase):
         )
         self.assertEqual(resp.status_code, 413)
         self.assertEqual(resp.get_json()["error"], "file_too_large")
+
+
+class LoginLimitTests(_AuthCase):
+    CFG = {"web_password": PASSWORD}
+
+    def _try(self, password, addr="10.0.0.7"):
+        return self.client.post(
+            "/login", data={"password": password}, environ_base={"REMOTE_ADDR": addr}
+        )
+
+    def test_wrong_passwords_answer_at_once(self):
+        import time as _time
+
+        start = _time.monotonic()
+        self.assertEqual(self._try("nope").status_code, 401)
+        self.assertLess(_time.monotonic() - start, 0.5)  # no sleep holding a thread
+
+    def test_after_five_wrong_passwords_logins_wait(self):
+        for _ in range(5):
+            self.assertEqual(self._try("nope").status_code, 401)
+        blocked = self._try(PASSWORD)  # even the right one, for now
+        self.assertEqual(blocked.status_code, 429)
+        self.assertIn("Too many wrong passwords", blocked.get_data(as_text=True))
+        # Another address is not blocked.
+        self.assertEqual(self._try(PASSWORD, addr="10.0.0.8").status_code, 302)
+
+
+class RevokeLoginTests(_AuthCase):
+    CFG = {"web_password": PASSWORD}
+
+    def _login(self, client):
+        r = client.post("/login", data={"password": PASSWORD})
+        self.assertEqual(r.status_code, 302)
+
+    def test_log_out_everywhere_ends_other_logins(self):
+        other = self.app.test_client()
+        self._login(self.client)
+        self._login(other)
+        self.assertEqual(other.get("/api/v1/sessions").status_code, 200)
+        self.client.post("/logout/everywhere")
+        self.assertEqual(other.get("/api/v1/sessions").status_code, 401)
+        self.assertEqual(self.client.get("/api/v1/sessions").status_code, 401)
+
+    def test_a_new_password_ends_logins_made_with_the_old(self):
+        self._login(self.client)
+        cookie = self.client.get_cookie("session")
+        self.assertIsNotNone(cookie)
+        new_cfg = dataclasses.replace(self._cfg, web_password="a new one")
+        app2 = create_app(new_cfg)
+        client2 = app2.test_client()
+        client2.set_cookie("session", cookie.value)
+        self.assertEqual(client2.get("/api/v1/sessions").status_code, 401)

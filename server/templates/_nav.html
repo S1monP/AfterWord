@@ -83,6 +83,7 @@
     {% if auth_enabled %}
       <form method="post" action="{{ url_for('auth.logout') }}">
         <button type="submit" class="nav__item">{{ icon("logout", 19) }}<span class="nav__label">Log out</span><span class="nav__tip">Log out</span></button>
+        <button type="submit" class="nav__item nav__item--quiet" formaction="{{ url_for('auth.logout_everywhere') }}" title="Also on every other browser and phone">{{ icon("logout", 19) }}<span class="nav__label">Log out everywhere</span><span class="nav__tip">Log out everywhere</span></button>
       </form>
     {% endif %}
     <button type="button" class="nav__item nav__pin" data-pin-rail>
