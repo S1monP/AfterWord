@@ -381,3 +381,51 @@ class NotesWebUITests(LRTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoteSourceTests(LRTestCase):
+    def test_a_note_from_the_api_is_always_the_users_own(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        store.upsert_session(
+            "ab12_memo",
+            title="x",
+            expected_count=1,
+            sample_rate=22050,
+            channels=1,
+            bits_per_sample=16,
+            started_at="2026-01-15T10:00:00Z",
+        )
+        r = self.client.post(
+            "/api/v1/notes",
+            json={"title": "n", "source": "voice_memo", "source_ref": "ab12_memo"},
+        )
+        self.assertEqual(r.status_code, 201)
+        note = r.get_json()["note"]
+        self.assertEqual(note["source"], "manual")
+        # Deleting it therefore never deletes the recording.
+        self.client.delete(f"/api/v1/notes/{note['id']}")
+        self.assertIsNotNone(store.get_session("ab12_memo"))
+
+    def test_a_memo_note_cannot_be_deleted_while_its_recording_is_processed(self):
+        from web.pipeline import _PIPELINES_IN_FLIGHT
+
+        store = self.app.config["AFTERWORD_STORAGE"]
+        store.upsert_session(
+            "ab12_busy",
+            title="x",
+            expected_count=1,
+            sample_rate=22050,
+            channels=1,
+            bits_per_sample=16,
+            started_at="2026-01-15T10:00:00Z",
+        )
+        note = self.app.config["AFTERWORD_NOTES_SERVICE"].create(
+            title="memo", source="voice_memo", source_ref="ab12_busy"
+        )
+        _PIPELINES_IN_FLIGHT.add("ab12_busy")
+        try:
+            r = self.client.delete(f"/api/v1/notes/{note.id}")
+        finally:
+            _PIPELINES_IN_FLIGHT.discard("ab12_busy")
+        self.assertEqual(r.status_code, 409)
+        self.assertIsNotNone(store.get_session("ab12_busy"))

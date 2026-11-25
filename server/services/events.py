@@ -43,6 +43,9 @@ MAX_REPEAT_OCCURRENCES = 52
 KINDS: frozenset[str] = frozenset({"lecture", "meeting", "other"})
 # 'extracted': filed from a recording (services/filing.py).
 SOURCES: frozenset[str] = frozenset({"manual", "ical_import", "subscription", "extracted"})
+#: What a subscribed calendar sets on its events (the event form shows
+#: these locked); the user may still change the kind and the course.
+FEED_OWNED = ("title", "starts_at", "ends_at", "location", "description", "source", "source_ref")
 
 # Match window for session→event matching. A session that started up
 # to 10 minutes before ``event_starts_at`` is still considered a
@@ -325,10 +328,25 @@ class EventsService:
         )
 
     def update(self, event_id: str, **fields: Any) -> Event:
+        """Change some of an event's fields. An event from a subscribed
+        calendar keeps what the calendar owns (:data:`FEED_OWNED`): only
+        its kind and course change here. Raises ``ValueError`` for an
+        invalid value, or an end before the start."""
         if not isinstance(event_id, str) or not event_id:
             raise ValueError("event_id is required")
-        if self._store.get_event(event_id) is None:
+        existing = self._store.get_event(event_id)
+        if existing is None:
             raise KeyError(event_id)
+        if existing.subscription_id:
+            owned = sorted(
+                f for f in FEED_OWNED if f in fields and fields[f] != getattr(existing, f)
+            )
+            if owned:
+                raise ValueError(
+                    "this event comes from a subscribed calendar, which sets its "
+                    + ", ".join(owned)
+                    + "; change it there"
+                )
         cleaned: dict[str, Any] = {}
         if "title" in fields:
             cleaned["title"] = _validate_title(fields["title"])
@@ -339,11 +357,14 @@ class EventsService:
         if "starts_at" in fields:
             cleaned["starts_at"] = _validate_starts_at(fields["starts_at"])
         if "ends_at" in fields:
-            effective_starts = cleaned.get("starts_at") or self._store.get_event(event_id).starts_at
+            effective_starts = cleaned.get("starts_at") or existing.starts_at
             cleaned["ends_at"] = _validate_ends_at(
                 fields["ends_at"],
                 starts_at=effective_starts,
             )
+        elif "starts_at" in cleaned and existing.ends_at:
+            # A new start must not pass the end it keeps.
+            _validate_ends_at(existing.ends_at, starts_at=cleaned["starts_at"])
         if "description" in fields:
             cleaned["description"] = _validate_optional_text(
                 fields["description"],

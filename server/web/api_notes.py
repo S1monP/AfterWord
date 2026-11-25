@@ -10,6 +10,7 @@ import services
 import services.notes  # noqa: F401
 import storage
 from web.common import current_app_notes_service, current_app_storage, json_object
+from web.pipeline import _PIPELINE_LOCK, _PIPELINES_IN_FLIGHT
 
 bp = Blueprint("notes_api", __name__)
 
@@ -57,15 +58,14 @@ def api_list_notes() -> Any:
 
 @bp.post("/api/v1/notes")
 def api_create_note() -> Any:
-    """Create a new note. Body: ``{title, body_md?, course_id?, source?,
-    source_ref?}``."""
+    """Create a new note. Body: ``{title, body_md?, course_id?}``.
+    A note made here is always the user's own: a voice memo's note
+    (tied to its recording) is only made by the pipeline."""
     payload = json_object()
     try:
         note = current_app_notes_service().create(
             title=payload.get("title", ""),
             body_md=payload.get("body_md", "") or "",
-            source=payload.get("source") or "manual",
-            source_ref=payload.get("source_ref"),
             course_id=payload.get("course_id"),
         )
     except ValueError as exc:
@@ -113,7 +113,16 @@ def api_delete_note(note_id: str) -> Any:
         return jsonify({"error": "not_found"}), 404
     store = current_app_storage()
     if note.source == "voice_memo" and note.source_ref and store.get_session(note.source_ref):
-        store.delete_session(note.source_ref)  # takes the note too
+        # Same rule as deleting the recording: not while it is processed.
+        with _PIPELINE_LOCK:
+            if note.source_ref in _PIPELINES_IN_FLIGHT:
+                return jsonify(
+                    {
+                        "error": "pipeline_running",
+                        "detail": "the recording is being processed; try again in a minute",
+                    }
+                ), 409
+            store.delete_session(note.source_ref)  # takes the note too
     else:
         current_app_notes_service().delete(note_id)
     return ("", 204)

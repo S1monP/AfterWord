@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from flask import Blueprint, current_app, jsonify, request
+from flask import Blueprint, jsonify, request
 
 import storage
 from web.common import current_app_events_service, json_object
@@ -130,7 +130,8 @@ def api_get_event(event_id: str) -> Any:
 @bp.patch("/api/v1/events/<event_id>")
 def api_update_event(event_id: str) -> Any:
     """Partial update. Body: any of ``{title, kind, starts_at,
-    ends_at, description, location, source, source_ref}``.
+    ends_at, description, location, course_id}`` (an event from a
+    subscribed calendar: only kind and course; the rest is a 400).
     Pass ``ends_at=null`` explicitly to clear it; pass
     ``description=null`` etc. to clear those too."""
     payload = json_object()
@@ -142,8 +143,6 @@ def api_update_event(event_id: str) -> Any:
         "ends_at",
         "description",
         "location",
-        "source",
-        "source_ref",
         "course_id",
     ):
         if field in payload:
@@ -176,7 +175,6 @@ def api_import_events_ics() -> Any:
 
     Returns ``{"imported": N, "added", "updated", "summary"}``; a file
     that isn't a calendar is a 400 with a ``detail`` for the user."""
-    cfg = current_app.config["AFTERWORD_CONFIG"]
     if "file" not in request.files:
         return jsonify(
             {
@@ -185,14 +183,17 @@ def api_import_events_ics() -> Any:
             }
         ), 400
     upload = request.files["file"]
-    raw = upload.read()
+    from services.calendar_feeds import MAX_BYTES
+
+    # The same limit as a subscribed link: a calendar is never larger.
+    raw = upload.read(MAX_BYTES + 1)
     if not raw:
         return jsonify({"error": "empty_file"}), 400
-    if len(raw) > cfg.max_upload_bytes:
+    if len(raw) > MAX_BYTES:
         return jsonify(
             {
                 "error": "file_too_large",
-                "detail": (f"file is {len(raw)} bytes; max is {cfg.max_upload_bytes}"),
+                "detail": f"a calendar file can be at most {MAX_BYTES // (1024 * 1024)} MB",
             }
         ), 413
     # ``kind`` (form field): what the events are; meeting by default.
