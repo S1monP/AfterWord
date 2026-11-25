@@ -920,6 +920,7 @@ class Storage:
                 "WHERE e.matched_session_id = sessions.id LIMIT 1) WHERE event_id IS NULL"
             )
             conn.commit()
+        self.retry_folder_removals()
         self._log(f"data dir: {self._data_dir}")
         self._log(f"DB ready: {self._db_path}")
 
@@ -2827,8 +2828,64 @@ class Storage:
                 "DELETE FROM notes WHERE source = 'voice_memo' AND source_ref = ?",
                 (session_id,),
             )
-        shutil.rmtree(self.session_dir(session_id), ignore_errors=True)
+        self._remove_folder(session_id)
         return True
+
+    #: settings key: recordings whose folder (audio) could not be removed
+    #: when they were deleted, retried at every start.
+    _PENDING_REMOVALS = "pending_folder_removals"
+
+    def _remove_folder(self, session_id: str) -> bool:
+        """Remove a deleted recording's folder. If that fails (on Windows
+        a file being played cannot be removed), it is noted and tried
+        again at the next start, so the audio does not stay behind."""
+        folder = self.session_dir(session_id)
+        shutil.rmtree(folder, ignore_errors=True)
+        pending = set(json.loads(self.get_settings().get(self._PENDING_REMOVALS) or "[]"))
+        if folder.exists():
+            log.warning("could not remove %s; trying again at the next start", folder)
+            pending.add(session_id)
+        else:
+            pending.discard(session_id)
+        self.set_setting(self._PENDING_REMOVALS, json.dumps(sorted(pending)))
+        return not folder.exists()
+
+    def retry_folder_removals(self) -> list[str]:
+        """Remove the folders of deleted recordings that stayed behind
+        (see :meth:`_remove_folder`), and log any other folder without
+        a recording. Returns the ids removed now."""
+        pending = json.loads(self.get_settings().get(self._PENDING_REMOVALS) or "[]")
+        removed = []
+        for session_id in pending:
+            if self.get_session(session_id) is None and self._remove_folder(session_id):
+                removed.append(session_id)
+        if self._sessions_dir.exists():
+            with self._tx() as conn:
+                known = {r["id"] for r in conn.execute("SELECT id FROM sessions").fetchall()}
+            strays = [
+                p.name for p in self._sessions_dir.iterdir() if p.is_dir() and p.name not in known
+            ]
+            if strays:
+                # Not removed: a folder without a row may be the only copy
+                # of a recording (a database restored from an older backup).
+                log.warning(
+                    "%d recording folder(s) have no recording in the database: %s",
+                    len(strays),
+                    ", ".join(sorted(strays)[:5]),
+                )
+        return removed
+
+    def backup_database(self, target: Path) -> None:
+        """A consistent copy of the database at ``target`` (SQLite's own
+        online backup, safe while the server runs)."""
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        dst = sqlite3.connect(tmp)
+        try:
+            self._connect().backup(dst)
+        finally:
+            dst.close()
+        os.replace(tmp, target)
 
     def filed_from(self, session_id: str) -> tuple[list[Task], list[Event]]:
         """The tasks/deadlines and events a recording filed."""

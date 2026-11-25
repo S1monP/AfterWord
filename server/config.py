@@ -135,6 +135,10 @@ class Config:
     secret_key: str = ""  # session cookie key; empty = generated + kept
     cookie_secure: bool = False  # True behind HTTPS (Caddy)
     allow_open: bool = False  # serve beyond this PC without a password
+    # Daily backups (backup.py): where, and how many database copies to
+    # keep (0 = off). None = <data_dir>/backups.
+    backup_dir_setting: Path | None = None
+    backup_keep: int = 7
 
     # Convenience paths derived from data_dir.
     @property
@@ -144,6 +148,10 @@ class Config:
     @property
     def sessions_dir(self) -> Path:
         return self.data_dir / "sessions"
+
+    @property
+    def backup_dir(self) -> Path:
+        return self.backup_dir_setting or self.data_dir / "backups"
 
     @property
     def inbox_dir(self) -> Path:
@@ -178,6 +186,12 @@ def load() -> Config:
         secret_key=_env("AFTERWORD_SECRET"),
         cookie_secure=_flag("AFTERWORD_COOKIE_SECURE"),
         allow_open=_flag("AFTERWORD_ALLOW_OPEN"),
+        backup_dir_setting=(
+            _resolve_dir(_env("AFTERWORD_BACKUP_DIR"), here)
+            if _env("AFTERWORD_BACKUP_DIR")
+            else None
+        ),
+        backup_keep=max(0, _env_int("AFTERWORD_BACKUP_KEEP", 7)),
     )
 
 

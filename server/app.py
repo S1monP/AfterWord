@@ -20,6 +20,7 @@ from typing import Any
 from flask import Flask, jsonify
 
 import auth
+import backup
 import config as config_mod
 import logsetup
 import services
@@ -148,6 +149,7 @@ def create_app(config: config_mod.Config | None = None) -> Flask:
     )
     _start_pipeline_worker(app)
     _start_retry_ticker(app)
+    backup.start(app)
     calendar_feeds.start_scheduler(app)
     try:
         # Recordings once "processed" without a key wait again, so the

@@ -79,8 +79,10 @@ class LRTestCase(unittest.TestCase):
         # on the post-upload status are deterministic. (Production
         # runs them in a background thread.)
         self.app.config["AFTERWORD_PIPELINE_BACKGROUND"] = False
-        # No calendar fetching from the network in tests.
+        # No calendar fetching from the network in tests, and no
+        # scheduled backups.
         self.app.config["AFTERWORD_SUBSCRIPTION_SYNC"] = False
+        self.app.config["AFTERWORD_BACKUPS"] = False
         self.client = self.app.test_client()
 
     def tearDown(self) -> None:
