@@ -102,9 +102,23 @@ class WebLoginTests(_AuthCase):
         self.assertEqual(self.client.get("/").status_code, 302)
 
     def test_next_cannot_leave_the_site(self):
-        for target in ("//evil.example/", "https://evil.example/", "/\\evil"):
+        for target in (
+            "//evil.example/",
+            "https://evil.example/",
+            "/\\evil",
+            "/\t/evil.example",
+            "/\n/evil.example",
+            "/\r/evil.example",
+            "/\x00/evil.example",
+        ):
             resp = self.client.post("/login", data={"password": PASSWORD, "next": target})
             self.assertEqual(resp.headers["Location"], "/", target)
+
+    def test_next_keeps_ordinary_paths(self):
+        resp = self.client.post(
+            "/login", data={"password": PASSWORD, "next": "/search?q=entropy%20law"}
+        )
+        self.assertEqual(resp.headers["Location"], "/search?q=entropy%20law")
 
     def test_device_endpoints_skip_the_login_but_need_the_token(self):
         self.assertEqual(self.announce().status_code, 401)

@@ -122,8 +122,17 @@ def _guard() -> Any | None:
 
 
 def _safe_next(target: str | None) -> str:
-    """Only same-site paths, so ?next= cannot send the user elsewhere."""
-    if target and target.startswith("/") and not target.startswith("//") and "\\" not in target:
+    """Only same-site paths, so ?next= cannot send the user elsewhere.
+
+    Browsers drop tabs and newlines from a URL and read a backslash as
+    a slash, so "/<TAB>/evil.example" would become "//evil.example":
+    any control character or backslash is refused outright."""
+    if (
+        target
+        and target.startswith("/")
+        and not target.startswith("//")
+        and not any(ch < " " or ch in "\\\x7f" for ch in target)
+    ):
         return target
     return "/"
 
