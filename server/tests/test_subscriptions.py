@@ -469,3 +469,30 @@ class SyncKeepsHistoryTests(_Base):
             with self.assertRaises(RuntimeError):
                 self.svc.sync(sub.id)
         self.assertEqual(self.titles(), before)
+
+
+class PrivateAddressTests(unittest.TestCase):
+    """A subscription never fetches from this machine or a private
+    network (no network is used: these are refused before connecting)."""
+
+    def test_private_and_local_addresses_are_refused(self):
+        for url in (
+            "http://127.0.0.1/cal.ics",
+            "http://localhost:8000/api/v1/sessions",
+            "http://192.168.0.1/cal.ics",
+            "http://10.1.2.3/cal.ics",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/cal.ics",
+            "http://[::ffff:127.0.0.1]/cal.ics",
+        ):
+            with self.subTest(url=url), self.assertRaises(calendar_feeds.FeedError):
+                calendar_feeds.fetch(url)
+
+    def test_a_redirect_into_the_private_network_is_refused(self):
+        import urllib.request
+
+        handler = calendar_feeds._CheckedRedirects()
+        req = urllib.request.Request("https://calendar.example/feed.ics")
+        for target in ("http://127.0.0.1/admin", "file:///etc/passwd"):
+            with self.subTest(target=target), self.assertRaises(calendar_feeds.FeedError):
+                handler.redirect_request(req, None, 302, "Found", {}, target)

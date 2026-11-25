@@ -26,8 +26,10 @@ keys, so importing a file twice updates instead of duplicating.
 from __future__ import annotations
 
 import datetime as _dt
+import ipaddress
 import logging
 import re
+import socket
 import threading
 import time
 import urllib.error
@@ -123,16 +125,54 @@ def display_url(url: str) -> str:
     return parts.netloc + path + ("?…" if parts.query else "")
 
 
+def check_public(url: str) -> None:
+    """Refuse a link whose host is, or resolves to, an address on this
+    machine or a private network (loopback, 10.x, 192.168.x, link-local,
+    ...): the server would otherwise fetch from places only it can
+    reach, on behalf of whoever adds the subscription."""
+    host = urllib.parse.urlsplit(url).hostname
+    if not host:
+        raise FeedError("That link has no host name.")
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError) as exc:
+        raise FeedError(f"Couldn't find the calendar's server ({host}).") from exc
+    for info in infos:
+        ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if not ip.is_global or ip.is_multicast:
+            raise FeedError(
+                "That link points to this computer or a private network; "
+                "only calendars on the internet can be added."
+            )
+
+
+class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to another public http(s) address."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme not in ("http", "https"):
+            raise FeedError("The calendar link redirects somewhere that is not a web address.")
+        check_public(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_CheckedRedirects)
+
+
 def fetch(url: str) -> bytes:
+    url = normalise_url(url)
+    check_public(url)
     req = urllib.request.Request(
-        normalise_url(url),
+        url,
         headers={
             "User-Agent": "AfterWord calendar sync",
             "Accept": "text/calendar, */*;q=0.5",
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as resp:
+        with _OPENER.open(req, timeout=FETCH_TIMEOUT_S) as resp:
             data = resp.read(MAX_BYTES + 1)
     except urllib.error.HTTPError as exc:
         raise FeedError(
