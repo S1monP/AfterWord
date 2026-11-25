@@ -7,6 +7,7 @@ import json
 import re
 
 import storage
+import timeutil
 from web.common import _KIND_LABEL, rec_title, rec_when
 
 # Characters Windows does not allow in file names.
@@ -36,16 +37,29 @@ def session_markdown(store: storage.Storage, session_id: str) -> tuple[str, str]
         out += ["", "## Added to your lists", ""]
         for t in tasks:
             label = "Deadline" if t.kind == "deadline" else "To-do"
-            due = f" (due {t.due_at[:10]})" if t.due_at else ""
+            due = f" (due {_local(t.due_at)})" if t.due_at else ""
             out.append(f"- {label}: {t.title}{due}")
         for e in events:
-            out.append(f"- Calendar: {e.title} ({e.starts_at[:16].replace('T', ' ')} UTC)")
+            when = "all day " + _local(e.starts_at)[:10] if e.all_day else _local(e.starts_at)
+            out.append(f"- Calendar: {e.title} ({when})")
     transcript = store.get_artifact(session_id, "transcript")
     if transcript and transcript.get("content"):
         out += ["", "## Transcript", "", transcript["content"].strip()]
-    day = (sess.started_at or "")[:10]
+    day = _local(sess.started_at)[:10]
     name = _UNSAFE.sub(" ", f"{day} {title}").strip()[:120] or session_id
     return f"{name}.md", "\n".join(out) + "\n"
+
+
+def _local(value: str | None) -> str:
+    """A stored UTC time as the user's local time, as every page shows
+    it: "2026-07-20 14:00", or the date alone at midnight (a deadline
+    due on a day)."""
+    local = timeutil.to_local(value)
+    if local is None:
+        return ""
+    if (local.hour, local.minute) == (0, 0):
+        return f"{local:%Y-%m-%d}"
+    return f"{local:%Y-%m-%d %H:%M}"
 
 
 def _summary(artifact) -> dict:

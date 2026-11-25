@@ -791,3 +791,30 @@ class DeleteExportTests(LRTestCase):
         finally:
             _PIPELINES_IN_FLIGHT.discard(sid)
         self.assertIsNotNone(self.app.config["AFTERWORD_STORAGE"].get_session(sid))
+
+
+class ExportTimesTests(LRTestCase):
+    def test_export_shows_local_dates_like_the_pages(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        sid = _seed_session(self, status="done", kind="lecture")
+        tasks = self.app.config["AFTERWORD_TASKS_SERVICE"]
+        # Due Monday 20 July (local, summer time) = 23:00 UTC the day before.
+        tasks.create(
+            title="Essay",
+            kind="deadline",
+            due_at="2026-07-20",
+            source="extracted",
+            source_ref=sid,
+        )
+        self.app.config["AFTERWORD_EVENTS_SERVICE"].create(
+            title="Office hours",
+            kind="meeting",
+            starts_at="2026-07-21T14:00",
+            source="extracted",
+            source_ref=sid,
+        )
+        md = self.client.get(f"/sessions/{sid}/export.md").get_data(as_text=True)
+        self.assertIn("- Deadline: Essay (due 2026-07-20)", md)
+        self.assertIn("- Calendar: Office hours (2026-07-21 14:00)", md)
+        self.assertNotIn("UTC", md)
+        self.assertIsNotNone(store.get_session(sid))
