@@ -745,9 +745,10 @@ def _time_match_session(storage: Storage, session_id: str) -> bool:
         if sess is None or sess.kind is not None:
             return False
         events = EventsService(storage)
-        event = events.suggest_match(session_id)
-        if event is None:
+        found = events.suggest_match_scored(session_id)
+        if found is None:
             return False
+        event, score = found
         if event.kind in storage.RECORDING_KINDS:
             storage.set_kind(session_id, event.kind, confidence=1.0)
         if event.course_id:
@@ -764,7 +765,7 @@ def _time_match_session(storage: Storage, session_id: str) -> bool:
                 )
             except (KeyError, ValueError):
                 pass
-        events.match_session(event.id, session_id, 1.0)
+        events.match_session(event.id, session_id, score)
         return True
     except Exception:  # pragma: no cover  (defensive)
         traceback.print_exc()

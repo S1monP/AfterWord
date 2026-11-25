@@ -418,6 +418,9 @@ class ImportIcsTests(LRTestCase):
         # ends_at to 23:59 of that day so it sorts after the noon start.
         self.assertEqual(ev_allday.ends_at, "2027-03-16T23:59:59Z")
         self.assertEqual(ev_allday.description, "Weekly sync")
+        # ...and flagged, so it is never matched to a recording.
+        self.assertTrue(ev_allday.all_day)
+        self.assertFalse(next(e for e in evs if e.title == "Calc II Lecture").all_day)
 
     def test_import_ics_empty_bytes_returns_zero(self):
         self.assertEqual(self._service().import_ics(b""), 0)

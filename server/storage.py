@@ -441,6 +441,9 @@ SCHEMA_ALTERS: tuple[str, ...] = (
     # sessions: length of the stitched audio in seconds, measured once
     # (by decoding) so pages and the pipeline don't probe the file.
     "ALTER TABLE sessions ADD COLUMN duration_s REAL",
+    # events: an all-day entry (a date, not a time). Stored as local
+    # noon to 23:59:59 of its days; never matched to recordings.
+    "ALTER TABLE events ADD COLUMN all_day INTEGER NOT NULL DEFAULT 0",
     # tasks: the merged todos + deadlines table; nothing to alter
     # because it was created at table-creation time. Future columns
     # go here.
@@ -740,6 +743,7 @@ class Event:
     created_at: str
     updated_at: str
     subscription_id: str | None = None
+    all_day: bool = False
 
     def to_api_dict(self) -> dict[str, Any]:
         return {
@@ -747,6 +751,7 @@ class Event:
             "title": self.title,
             "description": self.description,
             "kind": self.kind,
+            "all_day": self.all_day,
             "starts_at": self.starts_at,
             "ends_at": self.ends_at,
             "location": self.location,
@@ -861,6 +866,7 @@ class Storage:
             self._migrate_todos_to_tasks(conn)
             self._migrate_naive_started_at(conn)
             self._migrate_course_colors(conn)
+            self._migrate_all_day_events(conn)
             conn.commit()
         self._log(f"data dir: {self._data_dir}")
         self._log(f"DB ready: {self._db_path}")
@@ -888,6 +894,27 @@ class Storage:
                 )
         if rows:
             self._log(f"normalised started_at of {len(rows)} session(s) to UTC")
+
+    def _migrate_all_day_events(self, conn: sqlite3.Connection) -> None:
+        """Flag calendar entries imported before the all-day flag: they
+        were stored as local noon to 23:59:59 (the shape the feed parser
+        gives a date). Only feed and file events; runs once."""
+        if conn.execute("SELECT 1 FROM settings WHERE key = 'migrated_all_day'").fetchone():
+            return
+        rows = conn.execute(
+            "SELECT id, starts_at, ends_at FROM events "
+            "WHERE source IN ('subscription', 'ical_import') AND ends_at IS NOT NULL"
+        ).fetchall()
+        for row in rows:
+            start, end = timeutil.to_local(row["starts_at"]), timeutil.to_local(row["ends_at"])
+            if (
+                start is not None
+                and end is not None
+                and (start.hour, start.minute, start.second) == (12, 0, 0)
+                and (end.hour, end.minute, end.second) == (23, 59, 59)
+            ):
+                conn.execute("UPDATE events SET all_day = 1 WHERE id = ?", (row["id"],))
+        conn.execute("INSERT INTO settings (key, value) VALUES ('migrated_all_day', '1')")
 
     def _migrate_course_colors(self, conn: sqlite3.Connection) -> None:
         """Course colours were free hex values; they are now palette
@@ -2286,6 +2313,7 @@ class Storage:
         matched_session_id: str | None = None,
         match_confidence: float | None = None,
         subscription_id: str | None = None,
+        all_day: bool = False,
     ) -> Event:
         """Insert a new event. All validation is the caller's job
         (the service layer is responsible)."""
@@ -2297,8 +2325,8 @@ class Storage:
                     (id, title, description, kind, starts_at, ends_at,
                      location, source, source_ref, course_id,
                      matched_session_id, match_confidence,
-                     created_at, updated_at, subscription_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     created_at, updated_at, subscription_id, all_day)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event_id,
@@ -2316,6 +2344,7 @@ class Storage:
                     now,
                     now,
                     subscription_id,
+                    1 if all_day else 0,
                 ),
             )
         return self.get_event(event_id)  # type: ignore[return-value]
@@ -2343,6 +2372,7 @@ class Storage:
         matched_session_id: Any = _UNSET,
         match_confidence: Any = _UNSET,
         subscription_id: Any = _UNSET,
+        all_day: bool | None = None,
     ) -> Event:
         """Partial update. ``title``, ``kind``, ``starts_at``, ``source``
         use the simple None-means-don't-touch convention. The other
@@ -2387,6 +2417,9 @@ class Storage:
         if subscription_id is not _UNSET:
             sets.append("subscription_id = ?")
             params.append(subscription_id)
+        if all_day is not None:
+            sets.append("all_day = ?")
+            params.append(1 if all_day else 0)
         if not sets:
             existing = self.get_event(event_id)
             if existing is None:
@@ -2771,6 +2804,7 @@ class Storage:
             ),
             match_confidence=(row["match_confidence"] if "match_confidence" in keys else None),
             subscription_id=(row["subscription_id"] if "subscription_id" in keys else None),
+            all_day=bool(row["all_day"]) if "all_day" in keys else False,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )

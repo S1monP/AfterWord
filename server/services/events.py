@@ -205,6 +205,17 @@ def _validate_ends_at(
 # --- Match confidence math --------------------------------------------------
 
 
+def _length_seconds(ev: Event) -> float:
+    """An event's length; one without an end counts as an hour, the
+    window the matcher gives it."""
+    try:
+        start = _parse_iso(ev.starts_at)
+        end = _parse_iso(ev.ends_at) if ev.ends_at else start + _dt.timedelta(hours=1)
+    except ValueError:
+        return float("inf")
+    return max(0.0, (end - start).total_seconds())
+
+
 def suggest_match_confidence(
     session_started_at: str,
     event_starts_at: str,
@@ -487,6 +498,17 @@ class EventsService:
         ``matched_session_id`` on the event is NOT touched here —
         this is read-only. Use :meth:`match_session` to commit.
         """
+        found = self.suggest_match_scored(session_id)
+        return found[0] if found else None
+
+    def suggest_match_scored(self, session_id: str) -> tuple[Event, float] | None:
+        """:meth:`suggest_match` with the match's 0..1 score.
+
+        All-day entries (holidays, term markers) never match. Of the
+        events whose window covers the start, the shortest wins (a
+        tutorial inside a lab block), then the higher score (the next
+        lecture over the end of the previous one).
+        """
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("session_id is required")
         sess = self._store.get_session(session_id)
@@ -500,8 +522,10 @@ class EventsService:
             starts_before=window_hi,
             limit=500,
         )
-        best: tuple[float, Event] | None = None
+        best: tuple[tuple[float, float], Event, float] | None = None
         for ev in candidates:
+            if ev.all_day:
+                continue
             conf = suggest_match_confidence(
                 sess.started_at,
                 ev.starts_at,
@@ -509,9 +533,10 @@ class EventsService:
             )
             if conf is None:
                 continue
-            if best is None or conf > best[0]:
-                best = (conf, ev)
-        return best[1] if best else None
+            key = (_length_seconds(ev), -conf)
+            if best is None or key < best[0]:
+                best = (key, ev, conf)
+        return (best[1], best[2]) if best else None
 
     def match_session(
         self,

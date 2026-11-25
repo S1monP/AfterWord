@@ -123,6 +123,28 @@ def _event_view(ctx: _Ctx, ev) -> dict[str, Any]:
     start = timeutil.to_local(ev.starts_at)
     end = timeutil.to_local(ev.ends_at) if ev.ends_at else None
     label, sc, rec = _event_status(ctx, ev)
+    if ev.all_day:
+        # A date, not a time: listed first as "all day", kept off the
+        # hour grids (see _timed).
+        return {
+            "id": ev.id,
+            "title": ev.title,
+            "location": ev.location or "",
+            "description": (ev.description or "").strip().split("\n")[0],
+            "date": start.date(),
+            "start": "all day",
+            "end": "",
+            "start_min": -1,
+            "end_min": -1,
+            "all_day": True,
+            "cc": ctx.cc(ev.course_id),
+            "status": label,
+            "sc": sc,
+            "url": rec or f"/calendar?day={start.date().isoformat()}",
+            "recording": rec,
+            "kind": ev.kind,
+            "is_past": (end or start) <= ctx.now,
+        }
     start_min = start.hour * 60 + start.minute
     end_min = (end.hour * 60 + end.minute) if end and end.date() == start.date() else start_min + 60
     return {
@@ -141,8 +163,14 @@ def _event_view(ctx: _Ctx, ev) -> dict[str, Any]:
         "url": rec or f"/calendar?day={start.date().isoformat()}",
         "recording": rec,
         "kind": ev.kind,
+        "all_day": False,
         "is_past": (end or start + _dt.timedelta(hours=1)) <= ctx.now,
     }
+
+
+def _timed(views: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The views that go on an hour grid: not the all-day ones."""
+    return [v for v in views if not v["all_day"]]
 
 
 def _events_between(ctx: _Ctx, first: _dt.date, days: int) -> list[dict[str, Any]]:
@@ -176,7 +204,7 @@ def _schedule(ctx: _Ctx, week_offset: int) -> dict[str, Any]:
             }
         )
     sunday = monday + _dt.timedelta(days=6)
-    today_events = (
+    today_events = _timed(
         [v for v in week_events if v["date"] == ctx.today]
         if week_offset == 0
         else _events_between(ctx, ctx.today, 1)
@@ -204,8 +232,9 @@ def _schedule(ctx: _Ctx, week_offset: int) -> dict[str, Any]:
 def _next_up(ctx: _Ctx) -> dict[str, Any] | None:
     events, _ = current_app_events_service().list(
         starts_after=timeutil.fmt(ctx.now),
-        limit=1,
+        limit=20,
     )
+    events = [ev for ev in events if not ev.all_day][:1]
     if not events:
         return None
     view = _event_view(ctx, events[0])

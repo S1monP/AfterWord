@@ -91,6 +91,9 @@
               {% for x in c.deadlines %}
                 <span class="chip chip--due {{ x.cc }}{% if x.done %} is-done{% endif %}" title="Due · {{ x.title }}">Due · {{ x.title }}</span>
               {% endfor %}
+              {% for e in c.events if e.all_day %}
+                <span class="chip {{ e.cc }}" title="All day · {{ e.title }}">{{ e.title }}</span>
+              {% endfor %}
             </div>
           {% endfor %}
         </div>
@@ -154,8 +157,16 @@
         </div>
       </div>
 
-      {% if day.deadlines %}
+      {% set all_day = day.events|selectattr("all_day")|list %}
+      {% if day.deadlines or all_day %}
         <div class="cday__dues">
+          {% for e in all_day %}
+            <a class="duechip {{ e.cc }}" href="{{ e.recording or url_for('pages.ui_event_edit', event_id=e.id) }}">
+              {{ icon("calendar", 16) }}
+              <span class="duechip__body"><span class="duechip__title">{{ e.title }}</span></span>
+              <span class="mono duechip__time">all day</span>
+            </a>
+          {% endfor %}
           {% for x in day.deadlines %}
             <div class="duechip {{ x.cc }}{% if x.done %} is-done{% endif %}">
               {{ icon("flag", 16) }}
@@ -172,7 +183,7 @@
       {# Desktop: the day's events as a list. #}
       <div class="cday__list">
         {% if not day.events and not day.deadlines %}<p class="cday__empty">Nothing on this day.</p>{% endif %}
-        {% for e in day.events %}
+        {% for e in day.events if not e.all_day %}
           <div class="dev {{ e.cc }}">
             <div class="dev__meta"><i class="sq"></i><span class="mono">{{ e.start }}{% if e.end %}–{{ e.end }}{% endif %}</span>{% if e.location %}<span>· {{ e.location }}</span>{% endif %}</div>
             <div class="dev__title">{{ e.title }}</div>

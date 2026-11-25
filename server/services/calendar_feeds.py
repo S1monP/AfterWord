@@ -73,6 +73,7 @@ class FeedEvent:
     ends_at: str | None
     location: str | None
     description: str | None
+    all_day: bool = False
 
 
 @dataclass
@@ -202,9 +203,12 @@ def parse(data: bytes, start: _dt.date, end: _dt.date, cap: int = MAX_EVENTS) ->
             dtend = comp.get("DTEND")
             ends = None
             if dtend is not None:
-                all_day = not isinstance(dtend.dt, _dt.datetime)
-                one_day = all_day and dtend.dt <= (dtstart.dt + _dt.timedelta(days=1))
-                ends = _utc(dtstart.dt if one_day else dtend.dt, end_of_day=one_day)
+                if not isinstance(dtend.dt, _dt.datetime):
+                    # All-day: DTEND is the day after the last one.
+                    last = max(dtstart.dt, dtend.dt - _dt.timedelta(days=1))
+                    ends = _utc(last, end_of_day=True)
+                else:
+                    ends = _utc(dtend.dt)
             elif comp.get("DURATION") is not None:
                 ends = starts + comp["DURATION"].dt
         except (AttributeError, TypeError, ValueError, OverflowError):
@@ -230,6 +234,7 @@ def parse(data: bytes, start: _dt.date, end: _dt.date, cap: int = MAX_EVENTS) ->
                 ends_at=_iso(ends) if ends else None,
                 location=_clean(comp.get("LOCATION"), 200),
                 description=description,
+                all_day=not isinstance(dtstart.dt, _dt.datetime),
             )
         )
         if len(events) > cap:
@@ -278,7 +283,7 @@ def match_course(title: str, courses: list) -> str | None:
 
 def _changes(ev: Event, fe: FeedEvent) -> dict:
     out = {}
-    for f in ("title", "starts_at", "ends_at", "location", "description"):
+    for f in ("title", "starts_at", "ends_at", "location", "description", "all_day"):
         if getattr(ev, f) != getattr(fe, f):
             out[f] = getattr(fe, f)
     return out
@@ -457,6 +462,7 @@ class SubscriptionsService:
                 source=SOURCE_SUB,
                 source_ref=fe.key,
                 subscription_id=sub.id,
+                all_day=fe.all_day,
                 course_id=sub.course_id or match_course(fe.title, courses),
             )
             result.added += 1
@@ -511,6 +517,7 @@ class SubscriptionsService:
                     location=fe.location,
                     source=SOURCE_IMPORT,
                     source_ref=fe.key,
+                    all_day=fe.all_day,
                     course_id=match_course(fe.title, courses),
                 )
                 result.added += 1
