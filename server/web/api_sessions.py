@@ -356,6 +356,8 @@ def api_decide_proposal(session_id: str, index: int) -> Any:
         result = filing.decide(current_app_storage(), session_id, index, action)
     except KeyError:
         return jsonify({"error": "not_found"}), 404
+    except ValueError as exc:  # the item's date or text is not usable
+        return jsonify({"error": "invalid_item", "detail": str(exc)}), 400
     return jsonify({"ok": True, "result": result})
 
 

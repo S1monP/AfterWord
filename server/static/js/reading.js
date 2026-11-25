@@ -249,9 +249,18 @@
     items.push({ label: "Move to", icon: P.move, end: kindName, sub: KINDS.map(function (k) {
       return { label: k[0], checked: k[1] === kind, onSelect: function () {
         if (k[1] === kind) return;
-        AW.api("POST", "/api/v1/sessions/" + id + "/kind", { kind: k[1] })
-          .then(function () { afterLeaving(id, "Moved to " + k[0]); })
-          .catch(function (err) { AW.toast(err.message || "Could not move it"); });
+        function move() {
+          AW.api("POST", "/api/v1/sessions/" + id + "/kind", { kind: k[1] })
+            .then(function () { afterLeaving(id, "Moved to " + k[0]); })
+            .catch(function (err) { AW.toast(err.message || "Could not move it"); });
+        }
+        if (kind !== "voice_memo") return move();
+        // A memo's note is the memo: say what happens to it first.
+        AW.confirm({
+          title: "Move it out of Notes?", name: title,
+          text: "Its note leaves Notes. If you wrote in the note, it stays there as a note of its own.",
+          ok: "Move to " + k[0], plain: true,
+        }).then(function (yes) { if (yes) move(); });
       } };
     }) });
     if (kind === "lecture" || kind === "meeting") {

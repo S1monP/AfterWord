@@ -16,11 +16,10 @@ moment they were said (``source_ref``, ``source_offset_ms``). Items
 from a ``command`` recording ("add X to my calendar") carry no link:
 the recording is only its request.
 
-Re-processing a recording first removes the linked items it filed
-that were never touched (still open, never edited), so a re-run does
-not pile up copies and nothing the user edited or ticked off is lost.
-Items that repeat something already in the lists, or that are dated
-before the recording, are skipped.
+A linked item is in the lists because the user added it, so nothing
+ever removes it automatically: not a re-run, not moving the recording
+to another page. Items that repeat something already in the lists, or
+that are dated before the recording, are skipped.
 """
 
 from __future__ import annotations
@@ -174,7 +173,9 @@ def decide(storage: Storage, session_id: str, index: int, action: str) -> str:
 
 
 def refile(storage: Storage, session_id: str, items: list[dict]) -> dict:
-    """Replace what ``session_id`` filed with ``items``.
+    """File ``items`` from ``session_id`` (what a request recording
+    asked for). Nothing filed earlier is removed; duplicates of what is
+    already in the lists are skipped.
 
     Returns counts per list: ``{"task": n, "deadline": n, "event": n}``.
     Items that cannot be filed (no usable date where one is needed,
@@ -184,7 +185,6 @@ def refile(storage: Storage, session_id: str, items: list[dict]) -> dict:
     sess = storage.get_session(session_id)
     if sess is None:
         return counts
-    storage.delete_untouched_filed(session_id)
     linked = sess.kind not in UNLINKED_KINDS
     recorded = timeutil.to_local(sess.started_at) or timeutil.local_now()
     tasks, events = TasksService(storage), EventsService(storage)
@@ -347,8 +347,15 @@ def _words(text: str) -> set[str]:
     return {w for w in _WORD.findall(text.lower().replace("ё", "е")) if len(w) > 2}
 
 
+_NUMBER = re.compile(r"\d+")
+
+
 def _similar(a: str, b: str) -> bool:
-    """The same item worded a little differently (most words shared)."""
+    """The same item worded a little differently (most words shared).
+    Items that name different numbers ("Problem set 3" and "Problem set
+    4") are different items, however alike the rest is."""
+    if set(_NUMBER.findall(a)) != set(_NUMBER.findall(b)):
+        return False
     wa, wb = _words(a), _words(b)
     if not wa or not wb:
         return a.strip().lower() == b.strip().lower()

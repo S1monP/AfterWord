@@ -97,10 +97,14 @@ def set_kind_by_hand(
         confidence = 1.0
     sess = store.set_kind(session_id, kind, confidence=confidence, source="user")
     if before is not None and before.kind == "voice_memo" and kind != "voice_memo":
-        # Moved away from Notes: the memo's note goes (it was the memo).
+        # Moved away from Notes: the memo's note goes (it was the memo),
+        # unless the user wrote in it; then it stays, as their own note.
         note = store.note_for_recording(session_id)
         if note is not None:
-            store.delete_note(note.id)
+            if _note_was_edited(store, session_id, note):
+                store.detach_note(note.id)
+            else:
+                store.delete_note(note.id)
     if (
         kind is not None
         and before is not None
@@ -124,6 +128,14 @@ def set_kind_by_hand(
             )
         sess = store.get_session(session_id)
     return sess
+
+
+def _note_was_edited(store: storage.Storage, session_id: str, note) -> bool:
+    """Does a memo's note say anything other than its transcript?"""
+    from services.notes import memo_text
+
+    transcript = store.get_artifact(session_id, "transcript") or {}
+    return note.body_md.strip() != memo_text(transcript.get("content") or "").strip()
 
 
 def _kind_was_guessed(sess: storage.Session) -> bool:

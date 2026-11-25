@@ -1841,6 +1841,15 @@ class Storage:
             ).fetchone()
         return self._row_to_note(row) if row else None
 
+    def detach_note(self, note_id: str) -> None:
+        """Make a voice memo's note an ordinary note of the user's (it
+        stays when the recording moves or goes)."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE notes SET source = 'manual', source_ref = NULL WHERE id = ?",
+                (note_id,),
+            )
+
     def delete_note(self, note_id: str) -> bool:
         """Delete a note. Returns True if a row was removed, False if
         the note didn't exist."""
@@ -2688,22 +2697,6 @@ class Storage:
             return cur.rowcount
 
     # --- items filed from recordings (services/filing.py) -------------
-
-    def delete_untouched_filed(self, session_id: str) -> None:
-        """Remove what a recording filed that the user never touched
-        (still open, never edited), before it is filed again."""
-        with self._tx() as conn:
-            conn.execute(
-                "DELETE FROM tasks WHERE source = 'extracted' "
-                "AND source_ref = ? AND status = 'open' "
-                "AND updated_at = created_at",
-                (session_id,),
-            )
-            conn.execute(
-                "DELETE FROM events WHERE source = 'extracted' "
-                "AND source_ref = ? AND updated_at = created_at",
-                (session_id,),
-            )
 
     def unlink_filed(self, session_id: str) -> None:
         """Keep a deleted recording's filed items, minus their link."""
