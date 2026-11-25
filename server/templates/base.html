@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark light">
   <title>{% block title %}AfterWord{% endblock %}</title>
-  <script>try { if (localStorage.getItem("aw-rail") === "open") document.documentElement.dataset.rail = "open"; } catch (e) {}</script>
+  <script src="{{ asset('js/rail.js') }}"></script>
   <link rel="stylesheet" href="{{ asset('css/fonts.css') }}">
   <link rel="stylesheet" href="{{ asset('css/tokens.css') }}">
   <link rel="stylesheet" href="{{ asset('css/base.css') }}">

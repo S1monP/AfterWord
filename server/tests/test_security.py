@@ -83,3 +83,51 @@ class OriginTests(LRTestCase):
             headers={"Origin": "https://evil.example"},
         )
         self.assertEqual(r.status_code, 403)
+
+
+class HeaderTests(LRTestCase):
+    def test_every_page_and_api_answer_has_the_security_headers(self):
+        for url in ("/", "/calendar", "/api/v1/sessions", "/static/js/shell.js"):
+            with self.subTest(url=url):
+                h = self.client.get(url).headers
+                self.assertIn("script-src 'self'", h["Content-Security-Policy"])
+                self.assertIn("frame-ancestors 'none'", h["Content-Security-Policy"])
+                self.assertEqual(h["X-Content-Type-Options"], "nosniff")
+                self.assertEqual(h["X-Frame-Options"], "DENY")
+                self.assertEqual(h["Referrer-Policy"], "same-origin")
+                self.assertNotIn("Strict-Transport-Security", h)
+
+    def test_hsts_behind_https(self):
+        cfg = dataclasses.replace(self._cfg, cookie_secure=True)
+        h = create_app(cfg).test_client().get("/").headers
+        self.assertIn("max-age=", h["Strict-Transport-Security"])
+
+    def test_no_page_has_an_inline_script(self):
+        import re
+
+        self.app.config["AFTERWORD_EVENTS_SERVICE"].create(
+            title="e", kind="lecture", starts_at="2027-03-15T10:00:00Z"
+        )
+        ev_id = self.app.config["AFTERWORD_STORAGE"].list_events()[0][0].id
+        for url in (
+            "/",
+            "/lectures",
+            "/meetings",
+            "/notes",
+            "/other",
+            "/todos",
+            "/calendar",
+            "/events/new",
+            f"/events/{ev_id}/edit",
+            "/upload",
+            "/courses",
+            "/courses/admin",
+            "/login",
+            "/calendar/subscriptions",
+        ):
+            with self.subTest(url=url):
+                body = self.client.get(url, follow_redirects=True).get_data(as_text=True)
+                for tag in re.findall(r"<script\b[^>]*>", body):
+                    self.assertTrue(
+                        "src=" in tag or 'type="application/json"' in tag, f"{url}: {tag}"
+                    )

@@ -11,6 +11,11 @@
   PATCH, DELETE) must come from one of this server's own pages: its
   ``Origin`` (or else ``Referer``) has to be the address it was sent
   to. The recorder and scripts send neither and are not affected.
+* **Headers.** Every response says: run scripts and load content from
+  this server only (``Content-Security-Policy``; the pages have no
+  inline scripts), never inside another site's frame, don't guess
+  content types, send no referrer to other sites; and behind HTTPS
+  (``AFTERWORD_COOKIE_SECURE=1``) use HTTPS from now on (HSTS).
 """
 
 from __future__ import annotations
@@ -23,6 +28,24 @@ from urllib.parse import urlsplit
 from flask import Flask, current_app, jsonify, request
 
 _CHANGES = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+#: Style attributes are used for positions and course colours, so
+#: styles may be inline; scripts may not.
+CSP = "; ".join(
+    (
+        "default-src 'self'",
+        "script-src 'self'",
+        "style-src 'self' 'unsafe-inline'",
+        "img-src 'self' data:",
+        "media-src 'self'",
+        "font-src 'self'",
+        "connect-src 'self'",
+        "object-src 'none'",
+        "base-uri 'self'",
+        "form-action 'self'",
+        "frame-ancestors 'none'",
+    )
+)
 _DEFAULT_PORTS = {"http": "80", "https": "443"}
 
 
@@ -36,6 +59,18 @@ def init_app(app: Flask) -> None:
             names.add(f"{cfg.mdns_name.lower()}.local")
     app.config["AFTERWORD_HOST_NAMES"] = frozenset(names | {h.lower() for h in cfg.allowed_hosts})
     app.before_request(_check_request)
+    app.after_request(_add_headers)
+
+
+def _add_headers(response):
+    headers = response.headers
+    headers.setdefault("Content-Security-Policy", CSP)
+    headers.setdefault("X-Content-Type-Options", "nosniff")
+    headers.setdefault("X-Frame-Options", "DENY")
+    headers.setdefault("Referrer-Policy", "same-origin")
+    if current_app.config["AFTERWORD_CONFIG"].cookie_secure:
+        headers.setdefault("Strict-Transport-Security", "max-age=31536000")
+    return response
 
 
 def _split_host(value: str) -> tuple[str, str]:
