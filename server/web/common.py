@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from pathlib import Path
 from typing import Any
 
@@ -412,14 +411,6 @@ def _default_title_from_iso(iso_ts: str) -> str:
     else:
         time_str = "0000"
     return f"rec_{date}T{time_str}"
-
-
-def _file_mtime_iso(path: Path) -> str | None:
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        return None
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime))
 
 
 # ---------------------------------------------------------------------------

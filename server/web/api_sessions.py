@@ -4,6 +4,7 @@ pipeline retry, classification and web audio upload.
 
 from __future__ import annotations
 
+import datetime as _dt
 import logging
 import shutil
 from pathlib import Path
@@ -18,7 +19,6 @@ import timeutil
 from services import processing, transcode
 from web.common import (
     _default_title_from_iso,
-    _file_mtime_iso,
     _normalise_title,
     current_app_classification_service,
     current_app_storage,
@@ -38,6 +38,26 @@ from web.pipeline import (
 log = logging.getLogger(__name__)
 
 bp = Blueprint("sessions_api", __name__)
+
+
+def _upload_started_at(given: str | None, path: Path, cfg) -> str:
+    """When an uploaded recording was made: the date on the form (the
+    page fills it from the file's own date), else the file's
+    ``creation_time`` tag, else now. A date in the future is ignored."""
+    now = timeutil.local_now()
+    for candidate in (
+        given,
+        transcode.probe_creation_time(path, ffmpeg_path=cfg.ffmpeg_path),
+    ):
+        if not candidate or not str(candidate).strip():
+            continue
+        try:
+            when = timeutil.parse(str(candidate))
+        except ValueError:
+            continue
+        if when <= now + _dt.timedelta(minutes=5) and when.year >= 2000:
+            return timeutil.fmt(when)
+    return storage.now_iso()
 
 
 # --- API: sessions (create / list / get) ----------------------------
@@ -567,7 +587,7 @@ def api_upload_audio() -> Any:
     except OSError as exc:
         return jsonify({"error": "io_error", "detail": str(exc)}), 500
 
-    started_at = _file_mtime_iso(inbox_path) or storage.now_iso()
+    started_at = _upload_started_at(request.form.get("started_at"), inbox_path, cfg)
     if title is None:
         title = _default_title_from_iso(started_at)
 

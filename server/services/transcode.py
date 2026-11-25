@@ -232,6 +232,38 @@ def probe_duration(
         return None
 
 
+def probe_creation_time(
+    path: Path,
+    *,
+    ffmpeg_path: str = "ffmpeg",
+    timeout_sec: int = 30,
+) -> str | None:
+    """The ``creation_time`` tag a recorder or phone wrote into the
+    file (ISO-8601, as written), or ``None``."""
+    if not path.exists() or not ffprobe_available(ffmpeg_path):
+        return None
+    cmd = [
+        _ffprobe_path(ffmpeg_path),
+        "-v",
+        "error",
+        "-show_entries",
+        "format_tags=creation_time:stream_tags=creation_time",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        if line.strip():
+            return line.strip()
+    return None
+
+
 def decode_duration(
     path: Path,
     *,

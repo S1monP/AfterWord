@@ -380,3 +380,36 @@ class TranscodeUnitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UploadDateTests(LRTestCase):
+    """An uploaded recording is dated when it was made, not when it
+    arrived."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.use_stub_ai()
+
+    def _upload(self, **form):
+        r = self.client.post(
+            "/api/v1/uploads/audio",
+            data={"file": (_io_bytes(_make_wav_bytes()), "old.wav"), **form},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r.status_code, 201, r.get_data(as_text=True))
+        return r.get_json()["session"]
+
+    @skip_without_ffmpeg
+    def test_the_date_on_the_form_is_used(self):
+        sess = self._upload(started_at="2026-03-02T09:15")  # local (London, winter)
+        self.assertEqual(sess["started_at"], "2026-03-02T09:15:00Z")
+
+    @skip_without_ffmpeg
+    def test_a_future_or_bad_date_falls_back_to_now(self):
+        import storage
+
+        for bad in ("2999-01-01T10:00", "yesterday"):
+            with self.subTest(bad=bad):
+                before = storage.now_iso()
+                sess = self._upload(started_at=bad)
+                self.assertGreaterEqual(sess["started_at"], before[:16])

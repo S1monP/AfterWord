@@ -33,6 +33,11 @@
         <input class="field" type="text" name="title" maxlength="200" autocomplete="off" placeholder="Leave empty to name it automatically">
       </label>
 
+      <label class="form-row upl__title">
+        <span>Recorded <i class="eform__opt">taken from the file; change it if it's wrong</i></span>
+        <input class="field" type="datetime-local" name="started_at" step="60" data-started>
+      </label>
+
       <div class="upl__progress" data-progress hidden>
         <div class="upl__bar"><i data-bar></i></div>
         <span class="mono" data-progress-text>Uploading…</span>
