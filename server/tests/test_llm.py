@@ -1103,7 +1103,7 @@ class TextProviderTests(unittest.TestCase):
         with self.assertRaises(LLMError):
             p.extract("x", kind="alien")
 
-    def test_extract_raises_on_item_missing_keys(self):
+    def test_extract_skips_malformed_items(self):
         body = json.dumps(
             {
                 "choices": [
@@ -1111,7 +1111,11 @@ class TextProviderTests(unittest.TestCase):
                         "message": {
                             "content": json.dumps(
                                 {
-                                    "items": [{"type": "x"}],  # no 'text'
+                                    "items": [
+                                        {"type": "x"},  # no 'text'
+                                        "not an object",
+                                        {"type": "action_item", "text": "Read ch. 4"},
+                                    ],
                                 }
                             ),
                         },
@@ -1120,8 +1124,9 @@ class TextProviderTests(unittest.TestCase):
             }
         ).encode("utf-8")
         p = TextProvider("k", http_transport=_fake(200, body))
-        with self.assertRaises(LLMError):
-            p.extract("x", kind="lecture")
+        self.assertEqual(
+            p.extract("x", kind="lecture"), [{"type": "action_item", "text": "Read ch. 4"}]
+        )
 
     def test_extract_raises_on_http_error(self):
         p = TextProvider("k", http_transport=_fake(500, b"boom"))
@@ -1341,3 +1346,62 @@ class RetryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d, self.assertRaises(TimeoutError):
             TranscriptionProvider("k", http_transport=http).transcribe(_write_wav(Path(d)))
         self.assertEqual(len(http.calls), 1)
+
+
+class LongTranscriptTests(unittest.TestCase):
+    """Parts of a long transcript that fail are counted: a few are
+    dropped, most failing fails the step."""
+
+    def _provider(self, failing_parts):
+        sent = []
+
+        def transport(url, *, data=None, headers=None, timeout=60.0):
+            body = json.loads(data)
+            sent.append(body)
+            user = body["messages"][1]["content"]
+            part = None
+            if user.startswith("This is part ") or "This is section " in user:
+                marker = "This is part " if user.startswith("This is part ") else "This is section "
+                part = int(user.split(marker, 1)[1].split(" ", 1)[0])
+            if part in failing_parts:
+                return 200, json.dumps({"choices": [{"message": {"content": "no json"}}]}).encode()
+            if "Combine them" in user:
+                content = {"text": "Whole.", "key_points": []}
+            elif "main language" in body["messages"][0]["content"]:
+                content = {"language": "English"}
+            elif part is not None and "section" in user:
+                content = {"items": [{"type": "action_item", "text": f"Item {part}"}]}
+            else:
+                content = {"heading": f"H{part}", "text": "Notes.", "key_points": []}
+            return 200, json.dumps(
+                {"choices": [{"message": {"content": json.dumps(content)}}]}
+            ).encode()
+
+        return TextProvider("k", http_transport=transport), sent
+
+    def test_one_failed_part_is_dropped(self):
+        p, _ = self._provider({2})
+        self.assertEqual(p.summarize("word " * 12_000, kind="lecture").text, "Whole.")
+        items = p.extract("word " * 12_000, kind="lecture")
+        self.assertNotIn("Item 2", [i["text"] for i in items])
+        self.assertIn("Item 1", [i["text"] for i in items])
+
+    def test_most_parts_failing_fails_the_step(self):
+        p, _ = self._provider({1, 2, 3, 4})
+        with self.assertRaises(LLMError):
+            p.summarize("word " * 12_000, kind="lecture")
+        with self.assertRaises(LLMError):
+            p.extract("word " * 12_000, kind="lecture")
+
+    def test_a_full_chunk_reaches_the_model_whole(self):
+        p, sent = self._provider(set())
+        p.extract("word " * 12_000, kind="lecture")  # full 12k-char chunks
+        parts = [
+            b["messages"][1]["content"]
+            for b in sent
+            if "This is section" in b["messages"][1]["content"]
+        ]
+        chunks = llm._chunk_text("word " * 12_000)
+        self.assertEqual(len(parts), len(chunks))
+        for prompt, chunk in zip(parts, chunks, strict=True):
+            self.assertTrue(prompt.endswith(chunk))

@@ -1100,6 +1100,13 @@ _CHUNK_SIZE = 12_000
 # that straddles a boundary. ~1k chars is enough for ~2 sentences
 # of overlap.
 _CHUNK_OVERLAP = 1_000
+#: Room for the lines a prompt puts around a chunk ("This is part 2 of
+#: 5 ...", the recording date), so the limit never cuts the chunk.
+_PROMPT_HEADROOM = 2_000
+#: A long recording's summary or extraction fails when more than this
+#: share of its parts could not be done (instead of quietly dropping
+#: them).
+_MAX_FAILED_PARTS = 1 / 3
 
 
 def _chunk_text(
@@ -1282,11 +1289,11 @@ def _summarise_one_chunk(
     total_sections: int,
     kind: str | None = None,
     language: str | None = None,
-) -> Summary:
-    """Run the per-chunk notes LLM call. Returns an empty
-    :class:`Summary` on a parse error so the map step degrades
-    gracefully (the synthesis step will just have one fewer input).
-    The part's heading is returned as the only entry of ``sections``.
+) -> Summary | None:
+    """Run the per-chunk notes LLM call. Returns ``None`` when the
+    call or its parsing failed, so the caller can count failed parts
+    (see :func:`_check_parts`). The part's heading is returned as the
+    only entry of ``sections``.
     """
     user_prompt = (
         f"This is part {section_index + 1} of {total_sections} of "
@@ -1297,13 +1304,14 @@ def _summarise_one_chunk(
             _section_notes_prompt(kind, language),
             user_prompt,
             timeout=_SUMMARY_TIMEOUT,
-            max_chars=_CHUNK_SIZE,
+            max_chars=_CHUNK_SIZE + _PROMPT_HEADROOM,
         )
         raw = message.encode("utf-8")
         heading = _load_json_object(raw, "summary").get("heading")
         out = _parse_summarise_response(raw)
-    except LLMError:
-        return Summary(text="", key_points=[])
+    except LLMError as exc:
+        log.warning("summary of part %d of %d failed: %s", section_index + 1, total_sections, exc)
+        return None
     out.sections = (
         [{"heading": heading.strip(), "text": out.text}]
         if isinstance(heading, str) and heading.strip() and out.text
@@ -1355,10 +1363,10 @@ def _extract_one_chunk(
     total_sections: int,
     language: str | None = None,
     recorded_at: str | None = None,
-) -> list[dict]:
-    """Run the per-chunk extract LLM call. Returns an empty list
-    on a parse error so the dedupe step is robust to a single
-    chunk failing.
+) -> list[dict] | None:
+    """Run the per-chunk extract LLM call. Returns ``None`` when the
+    call or its parsing failed, so the caller can count failed parts
+    (see :func:`_check_parts`).
     """
     user_prompt = (
         f"Recording kind: {kind}\n"
@@ -1372,11 +1380,25 @@ def _extract_one_chunk(
             _EXTRACT_SECTION_PROMPT + "\n\n" + _language_rule(language),
             user_prompt,
             timeout=_SUMMARY_TIMEOUT,
-            max_chars=_CHUNK_SIZE,
+            max_chars=_CHUNK_SIZE + _PROMPT_HEADROOM,
         )
         return _parse_extract_response(message.encode("utf-8"))
-    except LLMError:
-        return []
+    except LLMError as exc:
+        log.warning(
+            "extraction from part %d of %d failed: %s", section_index + 1, total_sections, exc
+        )
+        return None
+
+
+def _check_parts(results: list, what: str) -> list:
+    """The parts that worked. Raises :class:`LLMError` when more than
+    ``_MAX_FAILED_PARTS`` of them failed, so a long recording is not
+    marked done with most of its summary or items missing."""
+    ok = [r for r in results if r is not None]
+    failed = len(results) - len(ok)
+    if failed and failed > len(results) * _MAX_FAILED_PARTS:
+        raise LLMError(f"{what}: {failed} of {len(results)} parts failed")
+    return ok
 
 
 def _normalise_item_text(text: str) -> str:
@@ -1725,10 +1747,13 @@ def _parse_extract_response(raw: bytes) -> list[dict]:
         raise LLMError(f"extraction 'items' is not a list: {raw_items!r}")
     out: list[dict] = []
     for i, item in enumerate(raw_items):
+        # One malformed item is dropped, not the whole extraction.
         if not isinstance(item, dict):
-            raise LLMError(f"extraction item {i} is not a dict: {item!r}")
+            log.warning("extraction item %d is not an object; skipped: %r", i, item)
+            continue
         if "type" not in item or "text" not in item:
-            raise LLMError(f"extraction item {i} missing 'type' or 'text': {item!r}")
+            log.warning("extraction item %d has no type or text; skipped: %r", i, item)
+            continue
         # Coerce text to a string; keep other keys verbatim so callers
         # can extend the schema (e.g. add a 'due' field for deadlines).
         normalised = dict(item)
@@ -1924,13 +1949,13 @@ class TextProvider(LLMProvider):
                 _summarise_prompt(kind, len(transcript), language),
                 f"Summarise this transcript:\n\n{transcript}",
                 timeout=_SUMMARY_TIMEOUT,
-                max_chars=_CHUNK_SIZE,
+                max_chars=_CHUNK_SIZE + _PROMPT_HEADROOM,
             )
             if not isinstance(message, str):
                 raise LLMError(f"Text model response message is not a string: {message!r}")
             return _parse_summarise_response(message.encode("utf-8"))
         # Long path: map-reduce.
-        partials = [
+        results = [
             _summarise_one_chunk(
                 self,
                 chunk,
@@ -1941,6 +1966,7 @@ class TextProvider(LLMProvider):
             )
             for i, chunk in enumerate(chunks)
         ]
+        partials = [p for p in _check_parts(results, "summary") if p.text or p.key_points]
         return _synthesise_summaries(
             self,
             partials,
@@ -1988,25 +2014,25 @@ class TextProvider(LLMProvider):
                     + f"\nTranscript:\n\n{transcript}"
                 ),
                 timeout=_SUMMARY_TIMEOUT,
-                max_chars=_CHUNK_SIZE,
+                max_chars=_CHUNK_SIZE + _PROMPT_HEADROOM,
             )
             if not isinstance(message, str):
                 raise LLMError(f"Text model response message is not a string: {message!r}")
             return _parse_extract_response(message.encode("utf-8"))
         # Long path: per-chunk extraction, then dedupe.
-        all_items: list[dict] = []
-        for i, chunk in enumerate(chunks):
-            all_items.extend(
-                _extract_one_chunk(
-                    self,
-                    chunk,
-                    kind=kind,
-                    section_index=i,
-                    total_sections=len(chunks),
-                    language=language,
-                    recorded_at=recorded_at,
-                )
+        results = [
+            _extract_one_chunk(
+                self,
+                chunk,
+                kind=kind,
+                section_index=i,
+                total_sections=len(chunks),
+                language=language,
+                recorded_at=recorded_at,
             )
+            for i, chunk in enumerate(chunks)
+        ]
+        all_items = [item for part in _check_parts(results, "extraction") for item in part]
         return _dedupe_items(all_items)
 
 
