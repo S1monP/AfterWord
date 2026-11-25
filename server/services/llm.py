@@ -337,6 +337,12 @@ DEFAULT_TRANSCRIBE_PROVIDER_OPTIONS: dict = {
 #: (the piece is then halved). A 25-minute MP3 piece is ~8 MB.
 MAX_TRANSCRIBE_BODY_BYTES = 24 * 1024 * 1024
 
+#: Longest an ffmpeg step here may run (a stream copy of hours of
+#: audio takes seconds), so a stuck ffmpeg cannot stall the only
+#: pipeline worker; and the "does ffmpeg run" check.
+FFMPEG_TIMEOUT_S = 600
+FFMPEG_PROBE_TIMEOUT_S = 10
+
 #: Valid recording kinds the classifier can return.
 #: Mirrors ``storage.RECORDING_KINDS`` and
 #: ``services.classification.VALID_KINDS``; kept here to avoid an
@@ -737,9 +743,10 @@ class TranscriptionProvider(LLMProvider):
                 result = subprocess.run(
                     [self._ffmpeg_path, "-version"],
                     capture_output=True,
+                    timeout=FFMPEG_PROBE_TIMEOUT_S,
                 )
                 self._ffmpeg_ok = result.returncode == 0
-            except OSError:
+            except (OSError, subprocess.SubprocessError):
                 self._ffmpeg_ok = False
         return self._ffmpeg_ok
 
@@ -805,8 +812,8 @@ class TranscriptionProvider(LLMProvider):
             str(Path(work_dir) / "piece_%04d.aac"),
         ]
         try:
-            result = subprocess.run(cmd, capture_output=True)
-        except OSError as exc:
+            result = subprocess.run(cmd, capture_output=True, timeout=FFMPEG_TIMEOUT_S)
+        except (OSError, subprocess.SubprocessError) as exc:
             raise LLMError(f"ffmpeg segmentation failed: {exc}") from exc
         if result.returncode != 0:
             stderr = (
@@ -880,8 +887,8 @@ class TranscriptionProvider(LLMProvider):
             str(out),
         ]
         try:
-            result = subprocess.run(cmd, capture_output=True)
-        except OSError as exc:
+            result = subprocess.run(cmd, capture_output=True, timeout=FFMPEG_TIMEOUT_S)
+        except (OSError, subprocess.SubprocessError) as exc:
             raise LLMError(f"ffmpeg cut failed: {exc}") from exc
         if result.returncode != 0 or not out.exists():
             raise LLMError(f"ffmpeg cut failed: exit {result.returncode}")
