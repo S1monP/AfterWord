@@ -544,9 +544,10 @@ class EventsService:
         session_id: str,
         confidence: float,
     ) -> Event:
-        """Mark ``event_id`` as the match for ``session_id`` with the
-        given confidence. Any other event that was pointing at the
-        same session is cleared, enforcing one-event-per-session.
+        """Mark ``session_id`` as recorded during ``event_id`` with the
+        given confidence. A recording belongs to one event (an earlier
+        match is undone); an event can have several recordings, and
+        shows its first.
 
         Raises :class:`KeyError` if the event or session doesn't exist.
         """
@@ -562,12 +563,11 @@ class EventsService:
             raise KeyError(event_id)
         if self._store.get_session(session_id) is None:
             raise KeyError(session_id)
-        self._store.clear_event_match_for_session(session_id)
-        return self._store.update_event(
-            event_id,
-            matched_session_id=session_id,
-            match_confidence=float(confidence),
-        )
+        sess = self._store.get_session(session_id)
+        if sess is not None and sess.event_id != event_id:
+            self._store.clear_event_match_for_session(session_id)
+        self._store.link_session_to_event(session_id, event_id, float(confidence))
+        return self._store.get_event(event_id)  # type: ignore[return-value]
 
     # -- .ics import -----------------------------------------------------
 

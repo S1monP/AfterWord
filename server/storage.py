@@ -461,6 +461,10 @@ SCHEMA_ALTERS: tuple[str, ...] = (
     # scheduled, and when the next one is due; NULL = none).
     "ALTER TABLE sessions ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",
     "ALTER TABLE sessions ADD COLUMN retry_at TEXT",
+    # sessions: the calendar event this recording was matched to. An
+    # event can have several (two recordings in one lecture); its
+    # matched_session_id is the first, the one the calendar opens.
+    "ALTER TABLE sessions ADD COLUMN event_id TEXT REFERENCES events(id) ON DELETE SET NULL",
     # events: an all-day entry (a date, not a time). Stored as local
     # noon to 23:59:59 of its days; never matched to recordings.
     "ALTER TABLE events ADD COLUMN all_day INTEGER NOT NULL DEFAULT 0",
@@ -618,6 +622,8 @@ class Session:
     # when the next one runs (None: no more).
     retry_count: int = 0
     retry_at: str | None = None
+    # The calendar event it was matched to, if any.
+    event_id: str | None = None
 
     @property
     def waiting_for_key(self) -> bool:
@@ -901,6 +907,12 @@ class Storage:
             self._migrate_naive_started_at(conn)
             self._migrate_course_colors(conn)
             self._migrate_all_day_events(conn)
+            # Recordings matched before sessions.event_id: take the link
+            # from the event.
+            conn.execute(
+                "UPDATE sessions SET event_id = (SELECT e.id FROM events e "
+                "WHERE e.matched_session_id = sessions.id LIMIT 1) WHERE event_id IS NULL"
+            )
             conn.commit()
         self._log(f"data dir: {self._data_dir}")
         self._log(f"DB ready: {self._db_path}")
@@ -1038,12 +1050,34 @@ class Storage:
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
         conn = self._connect()
+        if getattr(self._tls, "batch", 0):
+            yield conn  # inside batch(): it commits or rolls back
+            return
         try:
             yield conn
             conn.commit()
         except Exception:
             conn.rollback()
             raise
+
+    @contextmanager
+    def batch(self) -> Iterator[None]:
+        """Make the writes inside one transaction: all of them land, or
+        (on an exception) none. For bulk work such as a calendar sync,
+        which would otherwise commit every event on its own."""
+        depth = getattr(self._tls, "batch", 0)
+        conn = self._connect()
+        self._tls.batch = depth + 1
+        try:
+            yield
+            if depth == 0:
+                conn.commit()
+        except BaseException:
+            if depth == 0:
+                conn.rollback()
+            raise
+        finally:
+            self._tls.batch = depth
 
     # --- per-session locks ------------------------------------------------
 
@@ -1177,6 +1211,7 @@ class Storage:
             kind_source=row["kind_source"] if "kind_source" in row.keys() else None,
             retry_count=row["retry_count"] if "retry_count" in row.keys() else 0,
             retry_at=row["retry_at"] if "retry_at" in row.keys() else None,
+            event_id=row["event_id"] if "event_id" in row.keys() else None,
         )
 
     def set_retry(self, session_id: str, *, count: int, at: str | None) -> None:
@@ -2687,20 +2722,53 @@ class Storage:
         )
 
     def clear_event_match_for_session(self, session_id: str) -> int:
-        """Remove ``matched_session_id`` from any event that points at
-        ``session_id``. Returns count of rows cleared."""
+        """Unlink ``session_id`` from its event. An event that showed it
+        as its recording shows its next one (or none). Returns how many
+        events were changed."""
         with self._tx() as conn:
-            cur = conn.execute(
-                """
-                UPDATE events
-                SET matched_session_id = NULL,
-                    match_confidence = NULL,
-                    updated_at = ?
-                WHERE matched_session_id = ?
-                """,
-                (now_iso(), session_id),
+            conn.execute("UPDATE sessions SET event_id = NULL WHERE id = ?", (session_id,))
+            rows = conn.execute(
+                "SELECT id FROM events WHERE matched_session_id = ?", (session_id,)
+            ).fetchall()
+            for row in rows:
+                self._repoint_event(conn, row["id"], excluding=session_id)
+            return len(rows)
+
+    def link_session_to_event(self, session_id: str, event_id: str, confidence: float) -> None:
+        """Record that ``session_id`` was made during ``event_id``. The
+        event keeps its first recording as the one it shows."""
+        with self._tx() as conn:
+            conn.execute("UPDATE sessions SET event_id = ? WHERE id = ?", (event_id, session_id))
+            conn.execute(
+                "UPDATE events SET matched_session_id = ?, match_confidence = ?, updated_at = ? "
+                "WHERE id = ? AND (matched_session_id IS NULL OR matched_session_id = ? "
+                "OR matched_session_id NOT IN (SELECT id FROM sessions))",
+                (session_id, float(confidence), now_iso(), event_id, session_id),
             )
-            return cur.rowcount
+
+    def sessions_for_event(self, event_id: str) -> list[str]:
+        """The recordings matched to an event, oldest first."""
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id FROM sessions WHERE event_id = ? ORDER BY started_at", (event_id,)
+            ).fetchall()
+        return [r["id"] for r in rows]
+
+    def _repoint_event(
+        self, conn: sqlite3.Connection, event_id: str, *, excluding: str | None
+    ) -> None:
+        """Show the event's oldest remaining recording (or none)."""
+        row = conn.execute(
+            "SELECT id FROM sessions WHERE event_id = ? AND id IS NOT ? "
+            "ORDER BY started_at LIMIT 1",
+            (event_id, excluding),
+        ).fetchone()
+        conn.execute(
+            "UPDATE events SET matched_session_id = ?, "
+            "match_confidence = CASE WHEN ? IS NULL THEN NULL ELSE match_confidence END, "
+            "updated_at = ? WHERE id = ?",
+            (row["id"] if row else None, row["id"] if row else None, now_iso(), event_id),
+        )
 
     # --- items filed from recordings (services/filing.py) -------------
 
@@ -2725,10 +2793,16 @@ class Storage:
             return False
         self.unlink_filed(session_id)
         with self._tx() as conn:
-            # artifacts and chunks cascade; matched events are unset.
-            # Its search rows go at the next search (search.py). A voice
-            # memo's note goes with it: the note is the memo.
+            # artifacts and chunks cascade; an event that showed it shows
+            # its next recording. Its search rows go at the next search
+            # (search.py). A voice memo's note goes with it: the note is
+            # the memo.
+            shown = conn.execute(
+                "SELECT id FROM events WHERE matched_session_id = ?", (session_id,)
+            ).fetchall()
             conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            for row in shown:
+                self._repoint_event(conn, row["id"], excluding=session_id)
             conn.execute(
                 "DELETE FROM notes WHERE source = 'voice_memo' AND source_ref = ?",
                 (session_id,),
@@ -2758,9 +2832,14 @@ class Storage:
         """The calendar event a recording was matched to, if any."""
         with self._tx() as conn:
             row = conn.execute(
-                "SELECT * FROM events WHERE matched_session_id = ? ORDER BY starts_at LIMIT 1",
+                "SELECT e.* FROM events e JOIN sessions s ON s.event_id = e.id WHERE s.id = ?",
                 (session_id,),
             ).fetchone()
+            if row is None:  # a link from before sessions.event_id
+                row = conn.execute(
+                    "SELECT * FROM events WHERE matched_session_id = ? ORDER BY starts_at LIMIT 1",
+                    (session_id,),
+                ).fetchone()
         return self._row_to_event(row) if row is not None else None
 
     # --- search index (search.py builds the rows) --------------------------

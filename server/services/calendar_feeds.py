@@ -80,6 +80,9 @@ class FeedEvent:
 class Feed:
     name: str
     events: list[FeedEvent]
+    #: Entries in the window, cancelled ones included: 0 with events
+    #: stored means the feed is probably broken, not cleared.
+    entries: int = 0
 
 
 @dataclass
@@ -245,7 +248,7 @@ def parse(data: bytes, start: _dt.date, end: _dt.date, cap: int = MAX_EVENTS) ->
     # are left in.
     raw_name = re.sub(r"\\([,;\\])", r"\1", str(cal.get("X-WR-CALNAME", ""))).replace("\\n", " ")
     name = _clean(raw_name, 100) or ""
-    return Feed(name=name, events=events)
+    return Feed(name=name, events=events, entries=len(occurrences))
 
 
 # --- Courses ----------------------------------------------------------------------
@@ -279,6 +282,10 @@ def match_course(title: str, courses: list) -> str | None:
 
 
 # --- Applying a feed --------------------------------------------------------------
+
+
+def _has_recording(store: Storage, ev: Event) -> bool:
+    return bool(ev.matched_session_id) or bool(store.sessions_for_event(ev.id))
 
 
 def _changes(ev: Event, fe: FeedEvent) -> dict:
@@ -393,14 +400,18 @@ class SubscriptionsService:
         sub = self._store.get_subscription(sub_id)
         if sub is None:
             raise KeyError(sub_id)
-        with self._lock:
-            self._store.update_subscription(sub.id, last_attempt_at=storage.now_iso())
-            try:
-                feed = self._read(sub.url)
-            except (FeedError, ValueError) as exc:
-                self._store.update_subscription(sub.id, last_error=str(exc))
-                raise FeedError(str(exc)) from exc
-            return self._apply_subscription(self._store.get_subscription(sub.id), feed)  # type: ignore[arg-type]
+        # The fetch can take seconds; it is not done under the lock.
+        self._store.update_subscription(sub.id, last_attempt_at=storage.now_iso())
+        try:
+            feed = self._read(sub.url)
+        except (FeedError, ValueError) as exc:
+            self._store.update_subscription(sub.id, last_error=str(exc))
+            raise FeedError(str(exc)) from exc
+        with self._lock, self._store.batch():
+            current = self._store.get_subscription(sub.id)
+            if current is None:  # deleted while it was being fetched
+                raise KeyError(sub_id)
+            return self._apply_subscription(current, feed)
 
     def sync_due(self, every: _dt.timedelta = SYNC_EVERY) -> None:
         """Sync each subscription not tried in the last ``every``."""
@@ -466,13 +477,16 @@ class SubscriptionsService:
                 course_id=sub.course_id or match_course(fe.title, courses),
             )
             result.added += 1
-        # Gone from the feed (or cancelled): remove it, but only inside
-        # the window; older events are history and stay.
-        window_start = _iso(
-            _utc(_dt.datetime.combine(timeutil.local_today() - WINDOW_BACK, _dt.time()))
-        )
-        for key, ev in existing.items():
-            if key not in seen and ev.starts_at >= window_start:
+        # Gone from the feed (or cancelled): an upcoming event goes.
+        # One that has started is history, and one with a recording is
+        # the recording's context: both stay. A feed that comes back
+        # empty while it had events is more likely broken than cleared,
+        # so nothing goes then.
+        if feed.entries or not existing:
+            now = storage.now_iso()
+            for key, ev in existing.items():
+                if key in seen or ev.starts_at < now or _has_recording(store, ev):
+                    continue
                 store.delete_event(ev.id)
                 result.removed += 1
         store.update_subscription(
@@ -495,7 +509,7 @@ class SubscriptionsService:
         courses = store.list_courses()[0]
         subscribed = {ev.source_ref for s in self.list() for ev in store.events_from_feed(s.id)}
         existing = {ev.source_ref: ev for ev in store.events_from_feed(None, source=SOURCE_IMPORT)}
-        with self._lock:
+        with self._lock, store.batch():
             for fe in feed.events:
                 if fe.key in subscribed:
                     result.skipped += 1
