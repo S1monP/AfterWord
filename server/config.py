@@ -139,6 +139,10 @@ class Config:
     # keep (0 = off). None = <data_dir>/backups.
     backup_dir_setting: Path | None = None
     backup_keep: int = 7
+    # Names the server answers to besides IP addresses and localhost
+    # (security.py); empty = this PC's name and the mDNS name too.
+    allowed_hosts: tuple[str, ...] = ()
+    mdns_name: str = ""  # http://<name>.local on the home network (mdns.py)
 
     # Convenience paths derived from data_dir.
     @property
@@ -192,6 +196,12 @@ def load() -> Config:
             else None
         ),
         backup_keep=max(0, _env_int("AFTERWORD_BACKUP_KEEP", 7)),
+        allowed_hosts=tuple(
+            h.strip().lower()
+            for h in _env("AFTERWORD_ALLOWED_HOSTS").replace(",", " ").split()
+            if h.strip()
+        ),
+        mdns_name=_env("AFTERWORD_MDNS_NAME").strip(),
     )
 
 

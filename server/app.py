@@ -23,6 +23,7 @@ import auth
 import backup
 import config as config_mod
 import logsetup
+import security
 import services
 import services.classification
 import services.courses
@@ -109,6 +110,7 @@ def create_app(config: config_mod.Config | None = None) -> Flask:
         )
     if _x.name == "noop":
         log.warning("AFTERWORD_TEXT_API_KEY is not set; recordings will not be summarised")
+    security.init_app(app)
     auth.init_app(app)
     # Refuse oversized bodies before reading them (the upload handlers
     # used to buffer the whole body, then check). The margin covers
