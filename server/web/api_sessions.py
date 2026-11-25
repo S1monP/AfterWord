@@ -102,8 +102,9 @@ def api_create_session() -> Any:
     if title is not None and not isinstance(title, str):
         return jsonify({"error": "invalid_payload", "detail": "title must be a string"}), 400
 
+    store = current_app_storage()
     try:
-        sess, created = current_app_storage().upsert_session(
+        sess, created = store.upsert_session(
             session_id,
             title=title,
             expected_count=expected_count,
@@ -115,9 +116,18 @@ def api_create_session() -> Any:
     except ValueError as exc:
         return jsonify({"error": "invalid_payload", "detail": str(exc)}), 400
 
+    # What the server has, so a device resuming an upload sends only
+    # the rest (it skips a chunk whose size matches). Only while the
+    # audio is not stitched: a stitched session is a finished upload, or
+    # a different recording that reused the id, and must get every
+    # chunk again to tell which (already_stored).
+    have = {}
+    if store.open_full_audio(session_id) is None:
+        have = {str(k): v for k, v in store.received_chunk_sizes(session_id).items()}
     return jsonify(
         {
             "created": created,
+            "chunks": have,
             "session": sess.to_api_dict(),
         }
     ), (201 if created else 200)

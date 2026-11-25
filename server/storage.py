@@ -159,7 +159,7 @@ _SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_\-]{4,64}$")
 _CONTROL_CHARS_TITLE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 # The device's folder names (rec_2026-10-30T1310, rec_nt19_1) and the
 # upload page's default: placeholders, not names.
-_DEVICE_NAME = re.compile(r"^rec_(\d{4}-\d{2}-\d{2}T\d{4}|nt\d+)(_\d+)?$")
+_DEVICE_NAME = re.compile(r"^rec_(\d{4}-\d{2}-\d{2}T\d{4}(\d{2})?|nt\d+)(_\d+)*$")
 
 
 def title_is_placeholder(sess: Session) -> bool:
@@ -2291,6 +2291,15 @@ class Storage:
         if row["sha256"]:
             return row["sha256"] == digest
         return row["byte_size"] == size
+
+    def received_chunk_sizes(self, session_id: str) -> dict[int, int]:
+        """``{chunk index: byte size}`` of the chunks received so far."""
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT chunk_index, byte_size FROM chunks WHERE session_id = ?",
+                (session_id,),
+            ).fetchall()
+        return {r["chunk_index"]: r["byte_size"] for r in rows}
 
     def list_received_chunks(self, session_id: str) -> list[int]:
         with self._tx() as conn:

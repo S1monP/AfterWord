@@ -1229,3 +1229,43 @@ class FailedBadgeTests(LRTestCase):
         body = self.client.get("/").get_data(as_text=True)
         self.assertIn('<span class="nav__alert">1 failed</span>', body)
         self.assertIn("Lectures · 1 · 1 failed", body)
+
+
+class ResumeTests(LRTestCase):
+    """Announcing again tells the device which chunks the server has, so
+    an interrupted upload continues instead of starting over."""
+
+    def test_announce_lists_the_chunks_already_received(self):
+        sid = "ab12_rec_2026-01-15T100512"
+        first = self.client.post("/api/v1/sessions", json={"id": sid, "expected_count": 3})
+        self.assertEqual(first.get_json()["chunks"], {})
+        one = self.make_wav(b"\x01" * 300)
+        self.client.put(f"/api/v1/sessions/{sid}/chunks/1", data=one)
+        self.client.put(f"/api/v1/sessions/{sid}/chunks/2", data=self.make_wav(b"\x02" * 30))
+        again = self.client.post("/api/v1/sessions", json={"id": sid, "expected_count": 3})
+        self.assertEqual(
+            again.get_json()["chunks"], {"1": len(one), "2": len(self.make_wav(b"\x02" * 30))}
+        )
+
+    def test_a_stitched_session_lists_nothing(self):
+        sid = "ab12_rec_2026-01-15T100513"
+        self.client.post("/api/v1/sessions", json={"id": sid, "expected_count": 1})
+        self.client.put(f"/api/v1/sessions/{sid}/chunks/1", data=self.make_wav(b"\x01" * 300))
+        self.client.post(f"/api/v1/sessions/{sid}/finish")
+        again = self.client.post("/api/v1/sessions", json={"id": sid, "expected_count": 1})
+        self.assertEqual(again.get_json()["chunks"], {})
+
+    def test_device_folder_names_with_seconds_are_placeholders(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        for title in ("rec_2026-01-15T1005", "rec_2026-01-15T100512", "rec_2026-01-15T100512_4821"):
+            with self.subTest(title=title):
+                sess, _ = store.upsert_session(
+                    f"ab12_{title[-6:]}",
+                    title=title,
+                    expected_count=1,
+                    sample_rate=22050,
+                    channels=1,
+                    bits_per_sample=16,
+                    started_at="2026-01-15T10:05:12Z",
+                )
+                self.assertTrue(storage.title_is_placeholder(sess))
