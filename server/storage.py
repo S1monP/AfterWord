@@ -468,6 +468,10 @@ SCHEMA_ALTERS: tuple[str, ...] = (
     # events: an all-day entry (a date, not a time). Stored as local
     # noon to 23:59:59 of its days; never matched to recordings.
     "ALTER TABLE events ADD COLUMN all_day INTEGER NOT NULL DEFAULT 0",
+    # events: the weekly series an event was made in ("Repeats weekly"),
+    # so the series can be changed or deleted from one of them on.
+    "ALTER TABLE events ADD COLUMN series_id TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_events_series ON events(series_id, starts_at)",
     # tasks: the merged todos + deadlines table; nothing to alter
     # because it was created at table-creation time. Future columns
     # go here.
@@ -784,6 +788,7 @@ class Event:
     updated_at: str
     subscription_id: str | None = None
     all_day: bool = False
+    series_id: str | None = None
 
     def to_api_dict(self) -> dict[str, Any]:
         return {
@@ -792,6 +797,7 @@ class Event:
             "description": self.description,
             "kind": self.kind,
             "all_day": self.all_day,
+            "series_id": self.series_id,
             "starts_at": self.starts_at,
             "ends_at": self.ends_at,
             "location": self.location,
@@ -2439,6 +2445,7 @@ class Storage:
         match_confidence: float | None = None,
         subscription_id: str | None = None,
         all_day: bool = False,
+        series_id: str | None = None,
     ) -> Event:
         """Insert a new event. All validation is the caller's job
         (the service layer is responsible)."""
@@ -2450,8 +2457,8 @@ class Storage:
                     (id, title, description, kind, starts_at, ends_at,
                      location, source, source_ref, course_id,
                      matched_session_id, match_confidence,
-                     created_at, updated_at, subscription_id, all_day)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     created_at, updated_at, subscription_id, all_day, series_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event_id,
@@ -2470,6 +2477,7 @@ class Storage:
                     now,
                     subscription_id,
                     1 if all_day else 0,
+                    series_id,
                 ),
             )
         return self.get_event(event_id)  # type: ignore[return-value]
@@ -2563,6 +2571,18 @@ class Storage:
         updated = self.get_event(event_id)
         assert updated is not None
         return updated
+
+    def series_from(self, event: Event) -> list[Event]:
+        """``event`` and the later events of its weekly series, in order."""
+        if not event.series_id:
+            return [event]
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM events WHERE series_id = ? AND starts_at >= ? "
+                "ORDER BY starts_at, id",
+                (event.series_id, event.starts_at),
+            ).fetchall()
+        return [self._row_to_event(r) for r in rows]
 
     def delete_event(self, event_id: str) -> bool:
         with self._tx() as conn:
@@ -2958,6 +2978,7 @@ class Storage:
             match_confidence=(row["match_confidence"] if "match_confidence" in keys else None),
             subscription_id=(row["subscription_id"] if "subscription_id" in keys else None),
             all_day=bool(row["all_day"]) if "all_day" in keys else False,
+            series_id=row["series_id"] if "series_id" in keys else None,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )

@@ -295,6 +295,7 @@ class EventsService:
         source: str = "manual",
         source_ref: str | None = None,
         course_id: str | None = None,
+        series_id: str | None = None,
     ) -> Event:
         title = _validate_title(title)
         kind = _validate_kind(kind)
@@ -325,6 +326,7 @@ class EventsService:
             source=source,
             source_ref=source_ref,
             course_id=course_id,
+            series_id=series_id,
         )
 
     def update(self, event_id: str, **fields: Any) -> Event:
@@ -446,9 +448,11 @@ class EventsService:
         start_local = starts_dt.astimezone(tz)
         end_local = _parse_iso(ends_norm).astimezone(tz) if ends_norm else None
         first: Event | None = None
+        series_id = uuid.uuid4().hex if weeks > 1 else None
         for k in range(weeks):
             step = _dt.timedelta(days=7 * k)
             ev = self.create(
+                series_id=series_id,
                 title=title,
                 kind=kind,
                 starts_at=_fmt_iso(start_local + step),
@@ -463,6 +467,48 @@ class EventsService:
                 first = ev
         assert first is not None
         return first, weeks
+
+    def series_count(self, event: Event) -> int:
+        """How many events of its series start with it or later."""
+        return len(self._store.series_from(event))
+
+    def update_series(self, event_id: str, **fields: Any) -> int:
+        """Apply an edit to an event and the later events of its weekly
+        series: the same title, kind, course, place and description, and
+        the same move of the start (and length) as this one. Returns how
+        many events changed. Raises like :meth:`update`."""
+        event = self._store.get_event(event_id)
+        if event is None:
+            raise KeyError(event_id)
+        later = self._store.series_from(event)[1:]
+        tz = timeutil.local_tz()
+        old_start = _parse_iso(event.starts_at).astimezone(tz)
+        with self._store.batch():
+            updated = self.update(event_id, **fields)
+            new_start = _parse_iso(updated.starts_at).astimezone(tz)
+            new_end = _parse_iso(updated.ends_at).astimezone(tz) if updated.ends_at else None
+            shared = {k: v for k, v in fields.items() if k not in ("starts_at", "ends_at")}
+            for ev in later:
+                # Same weekday and time of day, in local wall-clock time.
+                start = _dt.datetime.combine(
+                    _parse_iso(ev.starts_at).astimezone(tz).date()
+                    + (new_start.date() - old_start.date()),
+                    new_start.timetz(),
+                )
+                moved = dict(shared, starts_at=_fmt_iso(start))
+                moved["ends_at"] = _fmt_iso(start + (new_end - new_start)) if new_end else None
+                self.update(ev.id, **moved)
+        return 1 + len(later)
+
+    def delete_series(self, event_id: str) -> int:
+        """Delete an event and the later events of its weekly series.
+        Recordings made in them stay. Returns how many went."""
+        event = self._store.get_event(event_id)
+        if event is None:
+            return 0
+        with self._store.batch():
+            gone = [ev for ev in self._store.series_from(event) if self.delete(ev.id)]
+        return len(gone)
 
     def delete(self, event_id: str) -> bool:
         """Delete an event. One from a calendar subscription stays
