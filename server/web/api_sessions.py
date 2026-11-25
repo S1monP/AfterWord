@@ -117,6 +117,10 @@ def api_put_chunk(session_id: str, chunk_index: int) -> Any:
         return jsonify({"error": "empty_body"}), 400
     try:
         size = store.write_chunk(session_id, chunk_index, body)
+    except storage.AlreadyStored as exc:
+        # The device treats this as a name clash: it renames the
+        # folder and uploads it as a new recording.
+        return jsonify({"error": "already_stored", "detail": str(exc)}), 409
     except (ValueError, RuntimeError) as exc:
         return jsonify({"error": "rejected", "detail": str(exc)}), 409
     return jsonify(

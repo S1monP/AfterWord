@@ -22,6 +22,7 @@ Concurrency model:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -168,6 +169,11 @@ WAV_HEADER_SIZE = 44
 
 # Sentinel for "argument was not passed" in update methods where
 # ``None`` is a legitimate value (e.g. clearing a column).
+class AlreadyStored(RuntimeError):
+    """A chunk for a session whose audio is already stitched, and not
+    the chunk it already has: a different recording reusing the id."""
+
+
 class _UnsetType:
     def __repr__(self) -> str:
         return "<UNSET>"
@@ -2046,6 +2052,14 @@ class Storage:
         sess = self.get_session(session_id)
         if sess is None:
             raise KeyError(session_id)
+        digest = hashlib.sha256(payload).hexdigest()
+        if self.full_audio_path(session_id).exists():
+            # The audio is already stitched. The same chunk sent again
+            # (the device missed the finish reply) is fine; anything
+            # else is a different recording that reused this id.
+            if self._same_chunk(session_id, chunk_index, payload, digest):
+                return len(payload)
+            raise AlreadyStored(f"session {session_id} already has its audio")
         if sess.status not in (STATUS_RECEIVING, STATUS_FAILED):
             raise RuntimeError(f"session {session_id} is {sess.status}; cannot accept chunks")
         if chunk_index > sess.expected_count and sess.expected_count > 0:
@@ -2070,13 +2084,15 @@ class Storage:
             with self._tx() as conn:
                 conn.execute(
                     """
-                    INSERT INTO chunks (session_id, chunk_index, byte_size, received_at)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO chunks
+                        (session_id, chunk_index, byte_size, sha256, received_at)
+                    VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(session_id, chunk_index) DO UPDATE SET
                         byte_size = excluded.byte_size,
+                        sha256 = excluded.sha256,
                         received_at = excluded.received_at
                     """,
-                    (session_id, chunk_index, len(payload), now),
+                    (session_id, chunk_index, len(payload), digest, now),
                 )
                 conn.execute(
                     "UPDATE sessions SET updated_at = ? WHERE id = ?",
@@ -2086,6 +2102,21 @@ class Storage:
                 self.update_status(session_id, STATUS_RECEIVING, status_detail=None)
             self._write_meta_json(session_id)
         return len(payload)
+
+    def _same_chunk(self, session_id: str, chunk_index: int, payload: bytes, digest: str) -> bool:
+        """Is ``payload`` the chunk this session already received at
+        ``chunk_index``? Rows from before checksums were kept compare
+        by size."""
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT byte_size, sha256 FROM chunks WHERE session_id = ? AND chunk_index = ?",
+                (session_id, chunk_index),
+            ).fetchone()
+        if row is None:
+            return False
+        if row["sha256"]:
+            return row["sha256"] == digest
+        return row["byte_size"] == len(payload)
 
     def list_received_chunks(self, session_id: str) -> list[int]:
         with self._tx() as conn:

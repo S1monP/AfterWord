@@ -949,3 +949,60 @@ class PipelineResilienceTests(LRTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SessionIdReuseTests(LRTestCase):
+    """A recording whose id is already stored (the device reused a
+    folder name) is refused with ``already_stored``; the same chunk
+    sent again after a lost finish reply is accepted."""
+
+    def _upload(self, sid: str, payload: bytes) -> int:
+        self.client.post("/api/v1/sessions", json={"id": sid, "expected_count": 1})
+        return self.client.put(
+            f"/api/v1/sessions/{sid}/chunks/1", data=payload, content_type="audio/wav"
+        ).status_code
+
+    def _stored(self, sid: str, status: str) -> bytes:
+        first = self.make_wav(b"\x01" * 400)
+        self.assertEqual(self._upload(sid, first), 200)
+        self.assertEqual(self.client.post(f"/api/v1/sessions/{sid}/finish").status_code, 200)
+        store = self.app.config["AFTERWORD_STORAGE"]
+        store.update_status(sid, status, status_detail="x")
+        return store.full_audio_path(sid).read_bytes()
+
+    def test_a_different_recording_is_refused_whatever_the_status(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        for status in (storage.STATUS_DONE, storage.STATUS_FAILED):
+            with self.subTest(status=status):
+                sid = f"ab12_rec_{status}"
+                audio = self._stored(sid, status)
+                r = self.client.put(
+                    f"/api/v1/sessions/{sid}/chunks/1",
+                    data=self.make_wav(b"\x02" * 900),
+                    content_type="audio/wav",
+                )
+                self.assertEqual(r.status_code, 409)
+                self.assertEqual(r.get_json()["error"], "already_stored")
+                self.assertEqual(store.full_audio_path(sid).read_bytes(), audio)
+                self.assertEqual(store.get_session(sid).status, status)
+
+    def test_the_same_chunk_again_is_accepted_and_finish_is_idempotent(self):
+        sid = "ab12_rec_same"
+        audio = self._stored(sid, storage.STATUS_DONE)
+        again = self.make_wav(b"\x01" * 400)
+        self.assertEqual(self._upload(sid, again), 200)
+        r = self.client.post(f"/api/v1/sessions/{sid}/finish")
+        self.assertEqual((r.status_code, r.get_json()["reason"]), (200, "already_ready"))
+        store = self.app.config["AFTERWORD_STORAGE"]
+        self.assertEqual(store.full_audio_path(sid).read_bytes(), audio)
+
+    def test_chunks_are_checksummed(self):
+        sid = "ab12_rec_sum"
+        payload = self.make_wav(b"\x03" * 100)
+        self._upload(sid, payload)
+        store = self.app.config["AFTERWORD_STORAGE"]
+        with store._tx() as conn:
+            row = conn.execute("SELECT sha256 FROM chunks WHERE session_id = ?", (sid,)).fetchone()
+        import hashlib
+
+        self.assertEqual(row["sha256"], hashlib.sha256(payload).hexdigest())
