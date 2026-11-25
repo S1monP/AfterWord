@@ -1088,6 +1088,8 @@ class Storage:
         creation and False on idempotent re-announce.
         """
         validate_session_id(session_id)
+        if title is not None and not isinstance(title, str):
+            raise ValueError("title must be a string")
         if (
             isinstance(expected_count, bool)
             or not isinstance(expected_count, int)
@@ -1330,7 +1332,11 @@ class Storage:
             raise ValueError(
                 f"unknown kind: {kind!r}; expected one of {sorted(self.RECORDING_KINDS)} or None"
             )
-        if confidence is not None and not (0.0 <= confidence <= 1.0):
+        if confidence is not None and (
+            isinstance(confidence, bool)
+            or not isinstance(confidence, (int, float))
+            or not 0.0 <= confidence <= 1.0
+        ):
             raise ValueError(f"confidence must be in [0, 1], got {confidence}")
         # When the kind is cleared (None), force-clear kind_confidence
         # too. A row with kind=NULL and kind_confidence=1.0 is

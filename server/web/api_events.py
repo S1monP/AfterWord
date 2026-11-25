@@ -7,7 +7,7 @@ from typing import Any
 from flask import Blueprint, current_app, jsonify, request
 
 import storage
-from web.common import current_app_events_service
+from web.common import current_app_events_service, json_object
 
 bp = Blueprint("events_api", __name__)
 
@@ -70,8 +70,13 @@ def api_list_events() -> Any:
 def api_create_event() -> Any:
     """Create an event. Body: ``{title, kind, starts_at, ends_at?,
     description?, location?, source?, source_ref?}``."""
-    payload = request.get_json(silent=True) or {}
-    repeat_until = (payload.get("repeat_until") or "").strip() or None
+    payload = json_object()
+    repeat_until = payload.get("repeat_until")
+    if repeat_until is not None and not isinstance(repeat_until, str):
+        return jsonify(
+            {"error": "invalid_payload", "detail": "repeat_until must be a date (YYYY-MM-DD)"}
+        ), 400
+    repeat_until = (repeat_until or "").strip() or None
     try:
         if repeat_until:
             ev, count = current_app_events_service().create_recurring(
@@ -128,7 +133,7 @@ def api_update_event(event_id: str) -> Any:
     ends_at, description, location, source, source_ref}``.
     Pass ``ends_at=null`` explicitly to clear it; pass
     ``description=null`` etc. to clear those too."""
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     kwargs: dict[str, Any] = {}
     for field in (
         "title",

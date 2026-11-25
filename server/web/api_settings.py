@@ -6,9 +6,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify
 
-from web.common import current_app_storage
+from web.common import current_app_storage, json_object
 
 bp = Blueprint("settings_api", __name__)
 
@@ -36,9 +36,7 @@ def api_get_settings() -> Any:
 @bp.patch("/api/v1/settings")
 def api_update_settings() -> Any:
     """Body: any of ``{"theme": ..., "scheme": ...}``."""
-    payload = request.get_json(silent=True)
-    if not isinstance(payload, dict):
-        return jsonify({"error": "invalid_json"}), 400
+    payload = json_object()
     for key, value in payload.items():
         if key not in CHOICES or value not in CHOICES[key]:
             return jsonify({"error": "invalid_setting", "key": key}), 400

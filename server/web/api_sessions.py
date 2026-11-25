@@ -24,6 +24,7 @@ from web.common import (
     current_app_storage,
     current_app_text_provider,
     current_app_transcript_provider,
+    json_object,
     recording_url,
 )
 from web.pipeline import (
@@ -63,7 +64,7 @@ def _upload_started_at(given: str | None, path: Path, cfg) -> str:
 # --- API: sessions (create / list / get) ----------------------------
 @bp.post("/api/v1/sessions")
 def api_create_session() -> Any:
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     session_id = payload.get("id") or storage.new_session_id()
     if not storage.is_valid_session_id(session_id):
         return jsonify(
@@ -98,6 +99,8 @@ def api_create_session() -> Any:
             }
         ), 400
     title = payload.get("title")
+    if title is not None and not isinstance(title, str):
+        return jsonify({"error": "invalid_payload", "detail": "title must be a string"}), 400
 
     try:
         sess, created = current_app_storage().upsert_session(
@@ -276,8 +279,7 @@ def api_transcribe_session(session_id: str) -> Any:
                 "session": sess.to_api_dict(),
             }
         ), 409
-    payload = request.get_json(silent=True)
-    from_scratch = isinstance(payload, dict) and payload.get("from_scratch") is True
+    from_scratch = json_object().get("from_scratch") is True
     try:
         result = reprocess(current_app._get_current_object(), session_id, from_scratch=from_scratch)
     except ValueError as exc:
@@ -369,7 +371,7 @@ def api_decide_proposal(session_id: str, index: int) -> Any:
     re-processed)."""
     from services import filing
 
-    action = (request.get_json(silent=True) or {}).get("action")
+    action = json_object().get("action")
     if action not in ("add", "dismiss"):
         return jsonify({"error": "invalid_payload", "detail": "action: add or dismiss"}), 400
     try:
@@ -395,7 +397,7 @@ def api_set_kind(session_id: str) -> Any:
     store = current_app_storage()
     if store.get_session(session_id) is None:
         return jsonify({"error": "not_found"}), 404
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     if "kind" not in payload:
         return jsonify(
             {
@@ -404,7 +406,16 @@ def api_set_kind(session_id: str) -> Any:
             }
         ), 400
     kind = payload["kind"]
-    if kind is not None and kind not in storage.Storage.RECORDING_KINDS:
+    confidence = payload.get("confidence")
+    if confidence is not None and (
+        isinstance(confidence, bool) or not isinstance(confidence, (int, float))
+    ):
+        return jsonify(
+            {"error": "invalid_payload", "detail": "confidence must be a number from 0 to 1"}
+        ), 400
+    if kind is not None and (
+        not isinstance(kind, str) or kind not in storage.Storage.RECORDING_KINDS
+    ):
         return jsonify(
             {
                 "error": "invalid_kind",
@@ -418,7 +429,7 @@ def api_set_kind(session_id: str) -> Any:
             current_app._get_current_object(),
             session_id,
             kind,
-            confidence=payload.get("confidence"),
+            confidence=confidence,
         )
     except ValueError as exc:
         return jsonify({"error": "invalid_payload", "detail": str(exc)}), 400
@@ -482,7 +493,7 @@ def api_set_title(session_id: str) -> Any:
     store = current_app_storage()
     if store.get_session(session_id) is None:
         return jsonify({"error": "not_found"}), 404
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     try:
         sess = store.set_session_title(
             session_id,
@@ -503,7 +514,7 @@ def api_assign_course(session_id: str) -> Any:
     store = current_app_storage()
     if store.get_session(session_id) is None:
         return jsonify({"error": "not_found"}), 404
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     if "course_id" not in payload:
         return jsonify(
             {
@@ -512,6 +523,10 @@ def api_assign_course(session_id: str) -> Any:
             }
         ), 400
     course_id = payload["course_id"]
+    if course_id is not None and not isinstance(course_id, str):
+        return jsonify(
+            {"error": "invalid_payload", "detail": "course_id must be a string or null"}
+        ), 400
     try:
         sess = store.set_session_course(session_id, course_id)
     except ValueError as exc:

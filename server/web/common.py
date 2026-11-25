@@ -9,7 +9,17 @@ import re
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, current_app, g, has_request_context, request, url_for
+from flask import (
+    Flask,
+    abort,
+    current_app,
+    g,
+    has_request_context,
+    jsonify,
+    make_response,
+    request,
+    url_for,
+)
 from markupsafe import Markup, escape
 
 import search
@@ -251,6 +261,24 @@ def asset(filename: str) -> str:
     except OSError:
         version = 0
     return url_for("static", filename=filename, v=version)
+
+
+def json_object() -> dict[str, Any]:
+    """The request's JSON body as an object. No body (or one that is
+    not JSON, like a form) is ``{}``; broken JSON, or JSON that is not
+    an object (an array, a string), answers 400 ``invalid_json``."""
+    payload = request.get_json(silent=True)
+    if payload is None:
+        if request.is_json and request.get_data(cache=True):
+            abort(make_response(jsonify({"error": "invalid_json"}), 400))
+        return {}
+    if not isinstance(payload, dict):
+        abort(
+            make_response(
+                jsonify({"error": "invalid_json", "detail": "the body must be a JSON object"}), 400
+            )
+        )
+    return payload
 
 
 def nav_context() -> dict[str, Any]:

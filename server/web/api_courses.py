@@ -7,7 +7,7 @@ from typing import Any
 from flask import Blueprint, jsonify, request
 
 import storage
-from web.common import current_app_courses_service
+from web.common import current_app_courses_service, json_object
 
 bp = Blueprint("courses_api", __name__)
 
@@ -58,7 +58,7 @@ def api_list_courses() -> Any:
 def api_create_course() -> Any:
     """Create a course. Body: ``{name, code?, color?,
     sort_order?}``."""
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     try:
         course = current_app_courses_service().create(
             name=payload.get("name", ""),
@@ -88,7 +88,7 @@ def api_get_course(course_id: str) -> Any:
 def api_update_course(course_id: str) -> Any:
     """Partial update. Body: any of ``{name, code, color,
     sort_order}``. ``code`` and ``color`` accept null to clear."""
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     kwargs: dict[str, Any] = {}
     for field in ("name", "code", "color", "sort_order"):
         if field in payload:

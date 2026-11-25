@@ -9,7 +9,7 @@ from flask import Blueprint, jsonify, request
 import services
 import services.notes  # noqa: F401
 import storage
-from web.common import current_app_notes_service, current_app_storage
+from web.common import current_app_notes_service, current_app_storage, json_object
 
 bp = Blueprint("notes_api", __name__)
 
@@ -59,7 +59,7 @@ def api_list_notes() -> Any:
 def api_create_note() -> Any:
     """Create a new note. Body: ``{title, body_md?, course_id?, source?,
     source_ref?}``."""
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     try:
         note = current_app_notes_service().create(
             title=payload.get("title", ""),
@@ -85,7 +85,7 @@ def api_get_note(note_id: str) -> Any:
 def api_update_note(note_id: str) -> Any:
     """Partial update. Body: any of ``{title, body_md, pinned,
     course_id}`` (``course_id`` null clears it)."""
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     kwargs: dict[str, Any] = {}
     if "title" in payload:
         kwargs["title"] = payload["title"]

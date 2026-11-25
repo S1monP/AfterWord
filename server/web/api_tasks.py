@@ -7,7 +7,7 @@ from typing import Any
 from flask import Blueprint, jsonify, request
 
 import storage
-from web.common import current_app_tasks_service
+from web.common import current_app_tasks_service, json_object
 
 bp = Blueprint("tasks_api", __name__)
 
@@ -66,7 +66,7 @@ def api_create_task() -> Any:
     ``kind`` is 'task' (personal) or 'deadline' (course-linked,
     requires ``due_at``). ``priority`` defaults to 'medium'.
     """
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     try:
         task = current_app_tasks_service().create(
             title=payload.get("title", ""),
@@ -105,7 +105,7 @@ def api_update_task(task_id: str) -> Any:
     rejected. Status is changed via the status endpoint so
     transition rules are enforced.
     """
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     kwargs: dict[str, Any] = {}
     for field in ("title", "body_md", "description", "priority", "kind"):
         if field in payload:
@@ -127,7 +127,7 @@ def api_update_task(task_id: str) -> Any:
 @bp.post("/api/v1/tasks/<task_id>/status")
 def api_set_task_status(task_id: str) -> Any:
     """Transition a task's status. Body: ``{status: "open"|"done"|"cancelled"}``."""
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     status = payload.get("status")
     if status is None:
         return jsonify({"error": "invalid_payload", "detail": "field 'status' is required"}), 400
