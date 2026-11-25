@@ -413,3 +413,19 @@ class UploadDateTests(LRTestCase):
                 before = storage.now_iso()
                 sess = self._upload(started_at=bad)
                 self.assertGreaterEqual(sess["started_at"], before[:16])
+
+
+class LongUploadTests(LRTestCase):
+    """A web upload is stored as a single chunk, whatever its length:
+    the device's per-chunk limit does not apply to it."""
+
+    @skip_without_ffmpeg
+    def test_an_upload_longer_than_a_device_chunk_is_stored(self):
+        import storage
+
+        store = self.app.config["AFTERWORD_STORAGE"]
+        aac = self.make_aac_bytes(1.0)
+        big = aac * (storage.MAX_CHUNK_BYTES // len(aac) + 2)  # ADTS frames concatenate
+        self.assertGreater(len(big), storage.MAX_CHUNK_BYTES)
+        sess = store.ingest_single_audio("ab12_long", "Long lecture", big, "2026-01-15T10:00:00Z")
+        self.assertEqual(sess.full_audio_size, len(big))

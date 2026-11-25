@@ -176,7 +176,9 @@ _CHUNK_INDEX_MIN = 1
 #: Most chunks a session may announce. The device writes one every
 #: 5 minutes and stops at 4 hours (48); this leaves plenty of room.
 MAX_EXPECTED_CHUNKS = 500
-#: Largest chunk body accepted. A 5-minute chunk is about 2.4 MB.
+#: Largest chunk the device endpoint accepts (a 5-minute chunk is about
+#: 2.4 MB). Not a limit of write_chunk: a web upload is stored as one
+#: chunk of any length.
 MAX_CHUNK_BYTES = 16 * 1024 * 1024
 WAV_HEADER_SIZE = 44
 
@@ -2217,8 +2219,6 @@ class Storage:
             raise AlreadyStored(f"session {session_id} already has its audio")
         if sess.status not in (STATUS_RECEIVING, STATUS_FAILED):
             raise RuntimeError(f"session {session_id} is {sess.status}; cannot accept chunks")
-        if len(payload) > MAX_CHUNK_BYTES:
-            raise ValueError(f"chunk is over {MAX_CHUNK_BYTES} bytes")
         if chunk_index > sess.expected_count:
             raise ValueError(
                 f"chunk_index {chunk_index} exceeds expected_count {sess.expected_count}"
