@@ -16,14 +16,16 @@ class _Provider(LLMProvider):
 
     name = "stub"
 
-    def __init__(self, kind, items):
+    def __init__(self, kind, items, *, confidence=0.9, transcript=None):
         self.kind, self.items, self.recorded_at = kind, items, None
+        self.confidence = confidence
+        self.transcript = transcript or "[00:10] Speaker 1: the essay is due next Friday"
 
     def transcribe(self, audio_path):
-        return "[00:10] Speaker 1: the essay is due next Friday"
+        return self.transcript
 
     def classify(self, transcript):
-        return Classification(kind=self.kind, confidence=0.9)
+        return Classification(kind=self.kind, confidence=self.confidence)
 
     def summarize(self, transcript, kind=None):
         return Summary(text="overview", key_points=[], title="Essays")
@@ -203,6 +205,55 @@ class FilingTests(LRTestCase):
         )
         sess = self.store.get_session(sid)
         self.assertEqual((sess.kind, sess.status), ("other", storage.STATUS_DONE))
+
+    def _run_command(self, **provider_kw):
+        sid = self._session(None)
+        provider = _Provider(
+            "command", [{"type": "action_item", "text": "Buy a lab coat"}], **provider_kw
+        )
+        result = processing.run_post_finish_pipeline(
+            self.store,
+            sid,
+            transcript_provider=provider,
+            classifier=provider,
+            llm_provider=provider,
+        )
+        return sid, result
+
+    def test_a_long_request_recording_is_kept_in_other(self):
+        # A lecture the model mislabels as a request: 59 minutes of
+        # transcript. Its to-do is filed, but the recording stays.
+        lines = "\n".join(f"[{m:02d}:00] Speaker 1: line {m}" for m in range(59))
+        sid, result = self._run_command(transcript=lines)
+        self.assertFalse(result["deleted"])
+        sess = self.store.get_session(sid)
+        self.assertEqual((sess.kind, sess.status), ("other", storage.STATUS_DONE))
+        self.assertTrue(self.store.full_audio_path(sid).exists())
+
+    def test_a_long_audio_request_is_kept_even_with_a_short_transcript(self):
+        sid = self._session(None)
+        self.store.set_duration(sid, 45 * 60.0)  # e.g. a mostly silent lecture
+        provider = _Provider("command", [{"type": "action_item", "text": "Buy a lab coat"}])
+        result = processing.run_post_finish_pipeline(
+            self.store,
+            sid,
+            transcript_provider=provider,
+            classifier=provider,
+            llm_provider=provider,
+        )
+        self.assertFalse(result["deleted"])
+        self.assertEqual(self.store.get_session(sid).kind, "other")
+
+    def test_an_unsure_request_recording_is_kept_in_other(self):
+        sid, result = self._run_command(confidence=0.55)
+        self.assertFalse(result["deleted"])
+        self.assertEqual(self.store.get_session(sid).kind, "other")
+        self.assertEqual(len(self._all_tasks()), 1)  # what it asked for is still filed
+
+    def test_a_short_sure_request_recording_is_deleted(self):
+        sid, result = self._run_command(confidence=0.9)
+        self.assertTrue(result["deleted"])
+        self.assertIsNone(self.store.get_session(sid))
 
     def test_moving_a_lecture_to_memos_drops_its_untouched_items(self):
         sid = self._session("lecture")

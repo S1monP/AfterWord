@@ -432,6 +432,9 @@ SCHEMA_ALTERS: tuple[str, ...] = (
     # ``source_ref`` is then the feed's key for it).
     "ALTER TABLE events ADD COLUMN subscription_id TEXT",
     "CREATE INDEX IF NOT EXISTS idx_events_feed ON events(subscription_id, source_ref)",
+    # sessions: length of the stitched audio in seconds, measured once
+    # (by decoding) so pages and the pipeline don't probe the file.
+    "ALTER TABLE sessions ADD COLUMN duration_s REAL",
     # tasks: the merged todos + deadlines table; nothing to alter
     # because it was created at table-creation time. Future columns
     # go here.
@@ -578,6 +581,8 @@ class Session:
     # (topic from the transcript), 'user' (renamed by hand, never
     # overwritten), or None (the device's folder name).
     title_source: str | None = None
+    # Length of the stitched audio in seconds; None until measured.
+    duration_s: float | None = None
 
     def to_api_dict(self) -> dict[str, Any]:
         return {
@@ -595,6 +600,7 @@ class Session:
             "channels": self.channels,
             "bits_per_sample": self.bits_per_sample,
             "full_audio_size": self.full_audio_size,
+            "duration_s": self.duration_s,
             "full_audio_url": (
                 f"/api/v1/sessions/{self.id}/audio"
                 if self.status
@@ -817,6 +823,11 @@ class Storage:
         self._session_locks: dict[str, threading.Lock] = {}
         self._session_locks_guard = threading.Lock()
         self._tls = threading.local()
+
+    @property
+    def ffmpeg_path(self) -> str:
+        """The ffmpeg binary the server was configured with."""
+        return self._config.ffmpeg_path
 
     # --- lifecycle --------------------------------------------------------
 
@@ -1089,7 +1100,16 @@ class Storage:
             kind_confidence=row["kind_confidence"] if "kind_confidence" in row.keys() else None,
             kind_set_at=row["kind_set_at"] if "kind_set_at" in row.keys() else None,
             title_source=(row["title_source"] if "title_source" in row.keys() else None),
+            duration_s=row["duration_s"] if "duration_s" in row.keys() else None,
         )
+
+    def set_duration(self, session_id: str, seconds: float | None) -> None:
+        """Record the stitched audio's length (None forgets it)."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET duration_s = ? WHERE id = ?",
+                (None if seconds is None else float(seconds), session_id),
+            )
 
     def _write_meta_json(self, session_id: str) -> None:
         """Mirror the session row to ``meta.json`` for human inspection."""
@@ -2143,6 +2163,7 @@ class Storage:
                     missing=[],
                     full_audio_size=0,
                 )
+            self.set_duration(session_id, None)  # new audio; measure again
             self.update_status(
                 session_id,
                 STATUS_READY,

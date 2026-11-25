@@ -33,6 +33,7 @@ The providers are injectable for tests; see
 from __future__ import annotations
 
 import json
+import re
 import traceback
 
 import timeutil
@@ -70,6 +71,11 @@ TRANSCRIPT_ONLY_KINDS = frozenset({"voice_memo"})
 #: Kinds that get no summary. A command recording ("add X to my
 #: calendar") still goes through extraction, so its request is filed.
 NO_SUMMARY_KINDS = TRANSCRIPT_ONLY_KINDS | {"command"}
+#: A request recording is only deleted once filed if it is this short
+#: and the label is this sure; anything else is kept (in Other), so a
+#: lecture the model mislabels can never lose its audio.
+COMMAND_MAX_SECONDS = 120.0
+COMMAND_MIN_CONFIDENCE = 0.8
 
 
 def _set_status(
@@ -578,11 +584,13 @@ def run_post_finish_pipeline(
         )
 
     # 9. A request recording ("remind me to ...") is not kept once
-    # what it asked for is filed. If nothing could be filed it was
-    # probably misheard, so it moves to Other instead of vanishing.
+    # what it asked for is filed, but only when it is clearly one: short
+    # and confidently labelled. If nothing could be filed it was
+    # probably misheard; either way it moves to Other instead of
+    # vanishing.
     deleted = False
     if kind in filing.UNLINKED_KINDS:
-        if filed:
+        if filed and _safe_to_delete_command(storage, session_id, transcript, confidence):
             deleted = storage.delete_session(session_id)
         else:
             storage.set_kind(session_id, "other", confidence=confidence)
@@ -596,6 +604,56 @@ def run_post_finish_pipeline(
         "extracted_items": len(items),
         "deleted": deleted,
     }
+
+
+def recording_seconds(storage: Storage, session_id: str) -> float | None:
+    """The stitched audio's length in seconds, measured once by decoding
+    and stored on the session. None when it can't be measured."""
+    sess = storage.get_session(session_id)
+    if sess is None:
+        return None
+    if sess.duration_s is not None:
+        return sess.duration_s
+    path = storage.open_full_audio(session_id)
+    if path is None:
+        return None
+    from services import transcode
+
+    seconds = transcode.decode_duration(path, ffmpeg_path=storage.ffmpeg_path)
+    if seconds is not None:
+        storage.set_duration(session_id, seconds)
+    return seconds
+
+
+_TIMESTAMP = re.compile(r"^\[(?:(\d+):)?(\d{1,2}):(\d{2})\]", re.MULTILINE)
+
+
+def _last_timestamp(transcript: str) -> float | None:
+    """Seconds of the last ``[MM:SS]`` / ``[H:MM:SS]`` marker, if any."""
+    found = _TIMESTAMP.findall(transcript or "")
+    if not found:
+        return None
+    h, m, s = found[-1]
+    return int(h or 0) * 3600 + int(m) * 60 + int(s)
+
+
+def _safe_to_delete_command(
+    storage: Storage,
+    session_id: str,
+    transcript: str,
+    confidence: float | None,
+) -> bool:
+    """A filed request recording may be deleted only if it is known to
+    be short and the label is confident. Unknown length means keep."""
+    if confidence is None or confidence < COMMAND_MIN_CONFIDENCE:
+        return False
+    seconds = recording_seconds(storage, session_id)
+    spoken = _last_timestamp(transcript)
+    if seconds is None:
+        seconds = spoken
+    elif spoken is not None:
+        seconds = max(seconds, spoken)
+    return seconds is not None and seconds <= COMMAND_MAX_SECONDS
 
 
 def _summary_payload(summary: Summary) -> str:
