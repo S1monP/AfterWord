@@ -19,6 +19,10 @@ sys.path.insert(0, str(ROOT))
 import config as config_mod  # noqa: E402
 import storage  # noqa: E402
 from app import create_app  # noqa: E402
+from services import llm as _llm  # noqa: E402
+
+# AI-call retries (llm.RETRY_DELAYS) happen without waiting in tests.
+_llm._sleep = lambda _seconds: None
 
 # Real ffmpeg when the host has one (uploads are transcoded to AAC at
 # ingest now, so upload/stitch tests need it); a dummy path otherwise,

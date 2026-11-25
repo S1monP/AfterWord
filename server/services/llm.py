@@ -32,6 +32,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -99,6 +100,52 @@ def _urllib_transport(
     except urllib.error.HTTPError as exc:
         body = exc.read() if hasattr(exc, "read") else b""
         return (exc.code, body)
+
+
+# --- Retries ----------------------------------------------------------------
+
+#: Waits (seconds) between attempts of a request that failed for a
+#: reason that passes: a rate limit, an overloaded upstream, the
+#: network. Three retries over about 40 s.
+RETRY_DELAYS: tuple[float, ...] = (2.0, 8.0, 30.0)
+#: Statuses worth another try of the same request.
+RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+#: Replaced in tests so retries don't wait.
+_sleep = time.sleep
+
+
+def _post_with_retries(
+    http: HttpTransport,
+    url: str,
+    *,
+    data: bytes,
+    headers: dict[str, str],
+    timeout: float,
+    what: str,
+    statuses: frozenset[int] = RETRY_STATUSES,
+    retry_timeouts: bool = True,
+) -> HttpResponse:
+    """POST through ``http``, trying again after ``RETRY_DELAYS`` when
+    the answer is one of ``statuses`` or the network failed (a read
+    timeout too, unless ``retry_timeouts`` is off). Returns the last
+    ``(status, body)``; re-raises the last network error."""
+    delays = (*RETRY_DELAYS, None)
+    for delay in delays:
+        try:
+            status, raw = http(url, data=data, headers=headers, timeout=timeout)
+        except (urllib.error.URLError, OSError) as exc:
+            timed_out = isinstance(exc, TimeoutError) or isinstance(
+                getattr(exc, "reason", None), TimeoutError
+            )
+            if delay is None or (timed_out and not retry_timeouts):
+                raise
+            log.warning("%s: %s; trying again in %g s", what, exc, delay)
+        else:
+            if status not in statuses or delay is None:
+                return status, raw
+            log.warning("%s: HTTP %s; trying again in %g s", what, status, delay)
+        _sleep(delay)
+    raise AssertionError("unreachable")  # pragma: no cover
 
 
 # --- Errors -----------------------------------------------------------------
@@ -627,11 +674,17 @@ class TranscriptionProvider(LLMProvider):
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
-        status, raw = self._http(
+        # Rate limits and network errors are retried here; an upstream
+        # 5xx/timeout instead cuts the piece in half (_transcribe_piece).
+        status, raw = _post_with_retries(
+            self._http,
             OPENROUTER_TRANSCRIPTIONS_URL,
             data=body,
             headers=headers,
             timeout=120.0,
+            what="transcription",
+            statuses=frozenset({429}),
+            retry_timeouts=False,
         )
         if status < 200 or status >= 300:
             raise LLMHTTPError(
@@ -872,9 +925,10 @@ class TranscriptionProvider(LLMProvider):
         if isinstance(exc, LLMError):
             # Our own oversized-body guard raises a plain LLMError.
             return True
-        # urllib.error.URLError, socket timeouts, and other
-        # network-level OSErrors.
-        return isinstance(exc, (urllib.error.URLError, OSError))
+        # A read timeout can be a piece too long for the upstream; a
+        # network that is down (already retried) is not helped by
+        # smaller pieces.
+        return isinstance(exc, TimeoutError)
 
     def _transcribe_piece(
         self,
@@ -1764,11 +1818,13 @@ class TextProvider(LLMProvider):
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
-        status, raw = self._http(
+        status, raw = _post_with_retries(
+            self._http,
             self._chat_url,
             data=body,
             headers=headers,
             timeout=timeout,
+            what="text model",
         )
         if status < 200 or status >= 300:
             raise LLMHTTPError(

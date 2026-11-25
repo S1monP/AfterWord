@@ -1278,3 +1278,66 @@ class DefaultProvidersTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _sequence(*answers):
+    """A transport that gives ``answers`` in turn: a (status, body)
+    tuple, or an exception to raise. Records how many calls came."""
+    calls = []
+
+    def transport(url, *, data=None, headers=None, timeout=60.0):
+        answer = answers[min(len(calls), len(answers) - 1)]
+        calls.append(url)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    transport.calls = calls
+    return transport
+
+
+_CHAT_OK = json.dumps(
+    {"choices": [{"message": {"content": '{"kind": "lecture", "confidence": 0.9}'}}]}
+).encode("utf-8")
+
+
+class RetryTests(unittest.TestCase):
+    def test_a_rate_limit_is_retried_then_succeeds(self):
+        http = _sequence((429, b"slow down"), (503, b"busy"), (200, _CHAT_OK))
+        result = TextProvider("k", http_transport=http).classify("hello")
+        self.assertEqual(result.kind, "lecture")
+        self.assertEqual(len(http.calls), 3)
+
+    def test_a_network_error_is_retried(self):
+        import urllib.error
+
+        http = _sequence(urllib.error.URLError("down"), (200, _CHAT_OK))
+        self.assertEqual(TextProvider("k", http_transport=http).classify("x").kind, "lecture")
+        self.assertEqual(len(http.calls), 2)
+
+    def test_it_gives_up_after_three_retries(self):
+        http = _sequence((503, b"down"))
+        with self.assertRaises(LLMHTTPError):
+            TextProvider("k", http_transport=http).classify("hello")
+        self.assertEqual(len(http.calls), 1 + len(llm.RETRY_DELAYS))
+
+    def test_a_client_error_is_not_retried(self):
+        http = _sequence((401, b"bad key"))
+        with self.assertRaises(LLMHTTPError):
+            TextProvider("k", http_transport=http).classify("hello")
+        self.assertEqual(len(http.calls), 1)
+
+    def test_transcription_retries_a_rate_limit_but_not_a_timeout(self):
+        import tempfile
+        from pathlib import Path
+
+        ok = json.dumps({"text": "hi"}).encode("utf-8")
+        http = _sequence((429, b"slow"), (200, ok))
+        with tempfile.TemporaryDirectory() as d:
+            text = TranscriptionProvider("k", http_transport=http).transcribe(_write_wav(Path(d)))
+        self.assertEqual((text, len(http.calls)), ("hi", 2))
+
+        http = _sequence(TimeoutError("read timed out"))
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(TimeoutError):
+            TranscriptionProvider("k", http_transport=http).transcribe(_write_wav(Path(d)))
+        self.assertEqual(len(http.calls), 1)
