@@ -896,6 +896,18 @@ class Storage:
         self._session_locks: dict[str, threading.Lock] = {}
         self._session_locks_guard = threading.Lock()
         self._tls = threading.local()
+        self._generation = 0
+        self._generation_lock = threading.Lock()
+
+    @property
+    def write_generation(self) -> int:
+        """Goes up whenever a write is committed (in this process), so a
+        cache built from the database knows when to look again."""
+        return self._generation
+
+    def _wrote(self) -> None:
+        with self._generation_lock:
+            self._generation += 1
 
     @property
     def ffmpeg_path(self) -> str:
@@ -1076,12 +1088,15 @@ class Storage:
         if getattr(self._tls, "batch", 0):
             yield conn  # inside batch(): it commits or rolls back
             return
+        before = conn.total_changes
         try:
             yield conn
             conn.commit()
         except Exception:
             conn.rollback()
             raise
+        if conn.total_changes != before:
+            self._wrote()
 
     @contextmanager
     def batch(self) -> Iterator[None]:
@@ -1090,11 +1105,14 @@ class Storage:
         which would otherwise commit every event on its own."""
         depth = getattr(self._tls, "batch", 0)
         conn = self._connect()
+        before = conn.total_changes
         self._tls.batch = depth + 1
         try:
             yield
             if depth == 0:
                 conn.commit()
+                if conn.total_changes != before:
+                    self._wrote()
         except BaseException:
             if depth == 0:
                 conn.rollback()

@@ -223,3 +223,23 @@ class SearchApiTests(_Base):
         self.assertIn("&lt;b&gt;<mark>lenses</mark>&lt;/b&gt;", body)
         plain = self.client.get(f"/lectures?session={sid}").get_data(as_text=True)
         self.assertNotIn("<mark>", plain)
+
+
+class SyncCostTests(LRTestCase):
+    def test_a_search_with_nothing_written_does_not_rescan(self):
+        from unittest import mock
+
+        import search
+
+        store = self.app.config["AFTERWORD_STORAGE"]
+        self.app.config["AFTERWORD_NOTES_SERVICE"].create(title="Entropy", body_md="heat")
+        search.sync(store)
+        search.sync(store)  # its own index writes: one more look
+        with mock.patch.object(
+            store, "search_source_stamps", wraps=store.search_source_stamps
+        ) as spy:
+            self.assertEqual(search.sync(store), 0)
+            spy.assert_not_called()
+            self.app.config["AFTERWORD_NOTES_SERVICE"].create(title="Gravity", body_md="mass")
+            self.assertEqual(search.sync(store), 1)
+            spy.assert_called_once()

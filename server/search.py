@@ -188,9 +188,13 @@ _SYNC_LOCK = threading.Lock()
 def sync(store: storage.Storage) -> int:
     """Bring the index up to date. Returns how many items changed.
 
-    Cheap when nothing changed (it compares stamps); the first search
-    after a recording is processed indexes its transcript."""
+    Free when nothing was written since the last sync (it is called on
+    every keystroke of a search); otherwise it compares stamps, and the
+    first search after a recording is processed indexes its transcript."""
     with _SYNC_LOCK:
+        generation = store.write_generation
+        if getattr(store, "search_synced_generation", None) == generation:
+            return 0
         current = {
             key: hashlib.blake2b(stamp.encode(), digest_size=16).hexdigest()
             for key, stamp in store.search_source_stamps().items()
@@ -209,6 +213,9 @@ def sync(store: storage.Storage) -> int:
             else:
                 store.search_put_item(*key, stamp, [r for r in rows if r])
             changed += 1
+        # The generation read before this sync: its own writes (and any
+        # made meanwhile) make the next call look once more, then rest.
+        store.search_synced_generation = generation
         return changed
 
 
