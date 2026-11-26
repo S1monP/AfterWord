@@ -198,6 +198,16 @@ class ExposureTests(unittest.TestCase):
     def test_allow_open_is_an_explicit_opt_out(self) -> None:
         self.assertEqual(config_mod.exposure_problem(self.cfg("0.0.0.0", allow_open=True)), "")
 
+    def test_a_bad_time_zone_stops_the_start(self) -> None:
+        for zone, ok in (("Europe/London", True), ("Mars/Olympus", False), ("../etc", False)):
+            with self.subTest(zone=zone), mock.patch.dict(os.environ, {"AFTERWORD_TIMEZONE": zone}):
+                problem = config_mod.startup_problem(self.cfg("127.0.0.1"))
+                self.assertEqual(problem == "", ok, problem)
+
+    def test_a_number_setting_that_is_not_a_number_stops_the_start(self) -> None:
+        with mock.patch.dict(os.environ, {"AFTERWORD_PORT": "eighty"}):
+            self.assertIn("AFTERWORD_PORT", config_mod.startup_problem(self.cfg("127.0.0.1")))
+
     def test_default_host_is_this_machine(self) -> None:
         with (
             mock.patch.object(config_mod, "_load_dotenv", lambda path: None),

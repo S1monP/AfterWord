@@ -189,7 +189,7 @@ def create_app(config: config_mod.Config | None = None) -> Flask:
 def main() -> None:
     cfg = config_mod.load()
     logsetup.setup()
-    problem = config_mod.exposure_problem(cfg)
+    problem = config_mod.startup_problem(cfg)
     if problem:
         log.error("not starting: %s", problem)
         raise SystemExit(2)

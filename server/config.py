@@ -220,6 +220,31 @@ def is_loopback(host: str) -> bool:
         return False
 
 
+def startup_problem(cfg: Config) -> str:
+    """Why the server must not start, or "": exposure (see
+    :func:`exposure_problem`), then settings that would otherwise fail
+    on every page or upload rather than at start."""
+    problem = exposure_problem(cfg)
+    if problem:
+        return problem
+    zone = os.environ.get("AFTERWORD_TIMEZONE", "").strip()
+    if zone:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(zone)
+        except (ZoneInfoNotFoundError, ValueError):
+            return (
+                f"AFTERWORD_TIMEZONE={zone!r} is not a time zone; use a name like "
+                "Europe/London or America/New_York."
+            )
+    for name in ("AFTERWORD_PORT", "AFTERWORD_MAX_UPLOAD_BYTES", "AFTERWORD_BACKUP_KEEP"):
+        raw = os.environ.get(name, "").strip()
+        if raw and not raw.lstrip("-").isdigit():
+            return f"{name}={raw!r} is not a whole number."
+    return ""
+
+
 def exposure_problem(cfg: Config) -> str:
     """Why the server must not start with ``cfg``, or "" when it may.
 
