@@ -15,6 +15,7 @@ import timeutil
 from services.llm import parse_transcript_lines
 from web.common import (
     _estimate_duration_seconds,
+    all_pages,
     course_cls,
     current_app_courses_service,
     current_app_notes_service,
@@ -53,7 +54,7 @@ class NotesList:
     def __init__(self) -> None:
         self.store = current_app_storage()
         self.today = timeutil.local_today()
-        self.notes, _ = current_app_notes_service().list(limit=500)
+        self.notes = all_pages(current_app_notes_service().list)
         self.courses = current_app_courses_service().list()[0]
         self.course_by_id = {c.id: c for c in self.courses}
 

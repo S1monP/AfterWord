@@ -385,9 +385,17 @@ class TasksService:
         kind: str | None = None,
         status: str | None = None,
         priority: str | None = None,
+        due_after: str | None = None,
+        due_before: str | None = None,
+        no_due: bool = False,
         limit: int = 100,
         offset: int = 0,
     ) -> tuple[list[Task], int]:
+        """Tasks by kind, status, priority and due window (stored UTC
+        strings; ``due_before`` exclusive)."""
+        for bound in (due_after, due_before):
+            if bound is not None and not isinstance(bound, str):
+                raise ValueError("due bounds must be ISO strings")
         if kind is not None:
             kind = _validate_kind(kind)
         if status is not None:
@@ -402,6 +410,9 @@ class TasksService:
             kind=kind,
             status=status,
             priority=priority,
+            due_after=due_after,
+            due_before=due_before,
+            no_due=no_due,
             limit=limit,
             offset=offset,
         )

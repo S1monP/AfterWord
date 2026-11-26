@@ -2186,10 +2186,14 @@ class Storage:
         kind: str | None = None,
         status: str | None = None,
         priority: str | None = None,
+        due_after: str | None = None,
+        due_before: str | None = None,
+        no_due: bool = False,
         limit: int = 100,
         offset: int = 0,
     ) -> tuple[list[Task], int]:
-        """List tasks with optional filters.
+        """List tasks with optional filters (``due_after`` inclusive,
+        ``due_before`` exclusive; ``no_due``: only those without one).
 
         Sort order: status (open first, then cancelled, then done),
         then by due date (overdue / dated first, no-date last), then
@@ -2210,6 +2214,14 @@ class Storage:
         if priority is not None:
             clauses.append("priority = ?")
             where_params.append(priority)
+        if due_after is not None:
+            clauses.append("due_at >= ?")
+            where_params.append(due_after)
+        if due_before is not None:
+            clauses.append("due_at < ?")
+            where_params.append(due_before)
+        if no_due:
+            clauses.append("due_at IS NULL")
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._tx() as conn:
             total = conn.execute(

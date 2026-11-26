@@ -226,6 +226,16 @@ def _file_one(
     return _add_task(tasks, sess, "task", text, due[0] if due else None, recorded_day, link)
 
 
+def _all(list_fn, **filters) -> list:
+    """Every item of a ``(items, total)`` list call."""
+    items: list = []
+    while True:
+        batch, total = list_fn(limit=500, offset=len(items), **filters)
+        items.extend(batch)
+        if not batch or len(items) >= total:
+            return items
+
+
 def _add_task(
     tasks: TasksService,
     sess,
@@ -240,8 +250,17 @@ def _add_task(
     day = due.date() if due else None
     # Compared with both lists: the same thing may come back once as a
     # deadline and once as a to-do.
-    open_items, _ = tasks.list(status="open", limit=1000)
-    if any(_same_day(t.due_at, day) and _similar(t.title, text) for t in open_items):
+    if day is None:
+        same_day = _all(tasks.list, status="open", no_due=True)
+    else:
+        start = _dt.datetime.combine(day, _dt.time(), tzinfo=timeutil.local_tz())
+        same_day = _all(
+            tasks.list,
+            status="open",
+            due_after=timeutil.fmt(start),
+            due_before=timeutil.fmt(start + _dt.timedelta(days=1)),
+        )
+    if any(_same_day(t.due_at, day) and _similar(t.title, text) for t in same_day):
         return None
     tasks.create(
         title=text,

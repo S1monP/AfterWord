@@ -755,3 +755,24 @@ class DeadlinesDeepLinkTests(LRTestCase):
         self.assertIn("CS101</span>", body)
         # The add bar offers the course.
         self.assertIn(f'<option value="{c["id"]}">CS101</option>', body)
+
+
+class NoSilentCapTests(LRTestCase):
+    def test_lists_past_one_page_are_complete(self):
+        from web.common import all_pages
+
+        svc = self.app.config["AFTERWORD_TASKS_SERVICE"]
+        for n in range(7):
+            svc.create(title=f"Task {n}", kind="task")
+        got = all_pages(svc.list, page=3, kind="task", status="open")
+        self.assertEqual(sorted(t.title for t in got), [f"Task {n}" for n in range(7)])
+
+    def test_deadlines_can_be_listed_by_due_window(self):
+        svc = self.app.config["AFTERWORD_TASKS_SERVICE"]
+        svc.create(title="In", kind="deadline", due_at="2027-03-15T12:00:00Z")
+        svc.create(title="Out", kind="deadline", due_at="2027-04-15T12:00:00Z")
+        svc.create(title="Undated", kind="task")
+        inside, _ = svc.list(due_after="2027-03-01T00:00:00Z", due_before="2027-04-01T00:00:00Z")
+        self.assertEqual([t.title for t in inside], ["In"])
+        undated, _ = svc.list(no_due=True)
+        self.assertEqual([t.title for t in undated], ["Undated"])

@@ -12,7 +12,7 @@ import datetime as _dt
 from typing import Any
 
 import timeutil
-from web.common import current_app_tasks_service
+from web.common import all_pages, current_app_tasks_service
 from web.home import _PRIO, _Ctx, _due_label, _said_in
 
 DONE_SHOWN = 100
@@ -90,7 +90,7 @@ def _deadline_groups(ctx: _Ctx, rows: list[dict[str, Any]]) -> list[dict[str, An
 
 def _list(ctx: _Ctx, kind: str) -> dict[str, Any]:
     svc = current_app_tasks_service()
-    open_tasks, _ = svc.list(kind=kind, status="open", limit=1000)
+    open_tasks = all_pages(svc.list, kind=kind, status="open")
     done_tasks, done_total = svc.list(kind=kind, status="done", limit=DONE_SHOWN)
     rows = [_row(ctx, t) for t in open_tasks if kind == "task" or t.due_at]
     # Done: the most recently finished first.

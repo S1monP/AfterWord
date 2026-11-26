@@ -12,7 +12,7 @@ import math
 from typing import Any
 
 import timeutil
-from web.common import current_app_tasks_service
+from web.common import all_pages, current_app_tasks_service
 from web.home import _Ctx, _events_between, _timed
 
 HOURS = (8, 21)  # the time grid, widened to fit events
@@ -25,8 +25,13 @@ LONG_STATUS = {
 
 
 def _deadlines_between(ctx: _Ctx, first: _dt.date, days: int) -> list[dict[str, Any]]:
-    tasks, _ = current_app_tasks_service().list(kind="deadline", limit=1000)
     last = first + _dt.timedelta(days=days)
+    tasks = all_pages(
+        current_app_tasks_service().list,
+        kind="deadline",
+        due_after=timeutil.local_midnight_utc(first),
+        due_before=timeutil.local_midnight_utc(last),
+    )
     out = []
     for t in tasks:
         if t.status == "cancelled":

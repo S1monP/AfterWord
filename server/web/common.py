@@ -263,6 +263,17 @@ def asset(filename: str) -> str:
     return url_for("static", filename=filename, v=version)
 
 
+def all_pages(list_fn, page: int = 500, **filters) -> list:
+    """Every item a ``(items, total)`` list call has, page by page, so a
+    long list is never cut off silently at one page."""
+    items: list = []
+    while True:
+        batch, total = list_fn(limit=page, offset=len(items), **filters)
+        items.extend(batch)
+        if not batch or len(items) >= total:
+            return items
+
+
 def json_object() -> dict[str, Any]:
     """The request's JSON body as an object. No body (or one that is
     not JSON, like a form) is ``{}``; broken JSON, or JSON that is not
