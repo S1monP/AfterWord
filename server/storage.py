@@ -355,7 +355,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         id          TEXT PRIMARY KEY,
         title       TEXT NOT NULL,
         body_md     TEXT NOT NULL,
-        body_html   TEXT,
+        body_html   TEXT,  -- unused: notes are rendered in the browser
         source      TEXT NOT NULL DEFAULT 'manual',
         source_ref  TEXT,
         pinned      INTEGER NOT NULL DEFAULT 0,
@@ -591,16 +591,12 @@ class Session:
 class Note:
     """In-memory view of a note row.
 
-    ``body_md`` is the canonical source (the user's text). ``body_html`` is
-    a pre-rendered cache kept in the row so list views don't re-render
-    on every fetch. The service layer is responsible for keeping these
-    two in sync; this dataclass is just a view.
+    ``body_md`` is the note itself (Markdown, rendered in the browser).
     """
 
     id: str
     title: str
     body_md: str
-    body_html: str | None
     source: str
     source_ref: str | None
     pinned: bool
@@ -615,7 +611,6 @@ class Note:
             "id": self.id,
             "title": self.title,
             "body_md": self.body_md,
-            "body_html": self.body_html,
             "source": self.source,
             "source_ref": self.source_ref,
             "pinned": self.pinned,
@@ -1684,33 +1679,28 @@ class Storage:
         *,
         title: str,
         body_md: str,
-        body_html: str | None,
         source: str = "manual",
         source_ref: str | None = None,
         pinned: bool = False,
         course_id: str | None = None,
         created_at: str | None = None,
     ) -> Note:
-        """Insert a new note. The caller is responsible for the rendered
-        ``body_html`` (the service layer renders markdown and passes
-        both fields in so the row is consistent in a single insert).
-        ``created_at`` defaults to now (a voice memo's note takes the
-        recording's time).
+        """Insert a new note. ``created_at`` defaults to now (a voice
+        memo's note takes the recording's time).
         """
         now = now_iso()
         with self._tx() as conn:
             conn.execute(
                 """
                 INSERT INTO notes
-                    (id, title, body_md, body_html, source, source_ref,
+                    (id, title, body_md, source, source_ref,
                      pinned, course_id, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     note_id,
                     title,
                     body_md,
-                    body_html,
                     source,
                     source_ref,
                     1 if pinned else 0,
@@ -1734,17 +1724,11 @@ class Storage:
         *,
         title: str | None = None,
         body_md: str | None = None,
-        body_html: str | None = None,
         pinned: bool | None = None,
         course_id: Any = _UNSET,
     ) -> Note:
         """Partial update. Only fields that are not None are touched
         (``course_id``: pass None to clear it).
-
-        If ``body_md`` is updated, ``body_html`` is expected to be the
-        freshly-rendered version of the new markdown (caller's job).
-        The previous ``body_html`` is replaced wholesale — we never
-        try to merge renders.
         """
         sets: list[str] = []
         params: list[Any] = []
@@ -1754,9 +1738,6 @@ class Storage:
         if body_md is not None:
             sets.append("body_md = ?")
             params.append(body_md)
-        if body_html is not None:
-            sets.append("body_html = ?")
-            params.append(body_html)
         if pinned is not None:
             sets.append("pinned = ?")
             params.append(1 if pinned else 0)
@@ -1854,7 +1835,6 @@ class Storage:
             id=row["id"],
             title=row["title"],
             body_md=row["body_md"],
-            body_html=row["body_html"],
             source=row["source"],
             source_ref=row["source_ref"],
             pinned=bool(row["pinned"]),
