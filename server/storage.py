@@ -847,6 +847,7 @@ class Storage:
                 "WHERE e.matched_session_id = sessions.id LIMIT 1) WHERE event_id IS NULL"
             )
             conn.commit()
+        self._run_migrations()
         self.retry_folder_removals()
         self._log(f"data dir: {self._data_dir}")
         self._log(f"DB ready: {self._db_path}")
@@ -874,6 +875,47 @@ class Storage:
                 )
         if rows:
             self._log(f"normalised started_at of {len(rows)} session(s) to UTC")
+
+    # --- numbered migrations ----------------------------------------------
+    #
+    # The base schema above is applied idempotently on every start. Changes
+    # that must run exactly once, in order, are numbered here; the database
+    # remembers the last one it has (PRAGMA user_version). Before any run,
+    # a copy of the database is kept as db/metadata.db.before-v<N>. Each
+    # migration runs in its own transaction, with the version bump.
+
+    def _migration_1(self, conn: sqlite3.Connection) -> None:
+        """Clear course ids that name a deleted course (databases from
+        before delete_course cleared them)."""
+        for table in self._COURSE_REFS:
+            conn.execute(
+                f"UPDATE {table} SET course_id = NULL WHERE course_id IS NOT NULL "
+                "AND course_id NOT IN (SELECT id FROM courses)"
+            )
+
+    _MIGRATIONS = ((1, "_migration_1"),)
+
+    @property
+    def schema_version(self) -> int:
+        with self._tx() as conn:
+            return conn.execute("PRAGMA user_version").fetchone()[0]
+
+    def _run_migrations(self) -> None:
+        current = self.schema_version
+        pending = [(v, name) for v, name in self._MIGRATIONS if v > current]
+        if not pending:
+            return
+        self.backup_database(self._db_path.with_name(f"metadata.db.before-v{pending[-1][0]}"))
+        conn = self._connect()
+        for version, name in pending:
+            try:
+                getattr(self, name)(conn)
+                conn.execute(f"PRAGMA user_version = {int(version)}")
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            self._log(f"database migrated to version {version}")
 
     def _migrate_all_day_events(self, conn: sqlite3.Connection) -> None:
         """Flag calendar entries imported before the all-day flag: they
@@ -1447,8 +1489,17 @@ class Storage:
         assert updated is not None
         return updated
 
+    #: Tables whose rows name a course. Not every database has a
+    #: foreign key with ON DELETE SET NULL on these (SQLite cannot add
+    #: one to an existing table), so deleting a course clears them here.
+    _COURSE_REFS = ("sessions", "tasks", "events", "notes", "calendar_subscriptions")
+
     def delete_course(self, course_id: str) -> bool:
         with self._tx() as conn:
+            for table in self._COURSE_REFS:
+                conn.execute(
+                    f"UPDATE {table} SET course_id = NULL WHERE course_id = ?", (course_id,)
+                )
             cur = conn.execute("DELETE FROM courses WHERE id = ?", (course_id,))
             return cur.rowcount > 0
 
