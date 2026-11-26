@@ -119,6 +119,8 @@
         <div class="notice reader__notice"><div><span class="notice__title">Waiting for an API key</span>No AI key is set, so this recording has not been processed yet. Set <code>AFTERWORD_TRANSCRIPTION_API_KEY</code> and <code>AFTERWORD_TEXT_API_KEY</code> and restart the server; it is processed then.</div></div>
       {% elif reader.no_speech %}
         <div class="notice reader__notice"><div><span class="notice__title">No speech detected</span>The recording seems to be silence, or too quiet to transcribe. Play it to check; if it's empty, delete it from the actions menu.</div></div>
+      {% elif reader.lost_seconds >= 0.5 %}
+        <div class="notice reader__notice"><div><span class="notice__title">Some audio is missing</span>The recorder lost about {{ reader.lost_seconds|round|int }} s of audio while recording, because its SD card fell behind. The rest is complete.</div></div>
       {% elif s.status == "receiving" %}
         <div class="notice reader__notice"><div><span class="notice__title">Still uploading</span>The device is sending this recording; it will be processed when it is complete.</div></div>
       {% endif %}

@@ -475,6 +475,9 @@ SCHEMA_ALTERS: tuple[str, ...] = (
     # event can have several (two recordings in one lecture); its
     # matched_session_id is the first, the one the calendar opens.
     "ALTER TABLE sessions ADD COLUMN event_id TEXT REFERENCES events(id) ON DELETE SET NULL",
+    # sessions: audio frames the recorder lost while recording (its SD
+    # card fell behind); each is 1024 samples, about 46 ms.
+    "ALTER TABLE sessions ADD COLUMN dropped_frames INTEGER NOT NULL DEFAULT 0",
     # events: an all-day entry (a date, not a time). Stored as local
     # noon to 23:59:59 of its days; never matched to recordings.
     "ALTER TABLE events ADD COLUMN all_day INTEGER NOT NULL DEFAULT 0",
@@ -638,6 +641,8 @@ class Session:
     retry_at: str | None = None
     # The calendar event it was matched to, if any.
     event_id: str | None = None
+    # Audio frames the recorder lost (about 46 ms each).
+    dropped_frames: int = 0
 
     @property
     def waiting_for_key(self) -> bool:
@@ -682,6 +687,7 @@ class Session:
             "duration_s": self.duration_s,
             "waiting_for_key": self.waiting_for_key,
             "retry_at": self.retry_at,
+            "dropped_frames": self.dropped_frames,
         }
 
 
@@ -1229,7 +1235,17 @@ class Storage:
             retry_count=row["retry_count"] if "retry_count" in row.keys() else 0,
             retry_at=row["retry_at"] if "retry_at" in row.keys() else None,
             event_id=row["event_id"] if "event_id" in row.keys() else None,
+            dropped_frames=row["dropped_frames"] if "dropped_frames" in row.keys() else 0,
         )
+
+    def set_dropped_frames(self, session_id: str, frames: int) -> None:
+        """Record how much audio the recorder lost (it says so when it
+        announces the upload)."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET dropped_frames = ? WHERE id = ?",
+                (max(0, int(frames)), session_id),
+            )
 
     def set_retry(self, session_id: str, *, count: int, at: str | None) -> None:
         """Record the automatic retries of a failed pipeline."""

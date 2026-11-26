@@ -1269,3 +1269,24 @@ class ResumeTests(LRTestCase):
                     started_at="2026-01-15T10:05:12Z",
                 )
                 self.assertTrue(storage.title_is_placeholder(sess))
+
+
+class DroppedAudioTests(LRTestCase):
+    def test_lost_audio_from_the_recorder_is_kept_and_shown(self):
+        sid = "ab12_rec_2026-01-15T100514"
+        r = self.client.post(
+            "/api/v1/sessions", json={"id": sid, "expected_count": 1, "dropped_frames": 65}
+        )
+        self.assertEqual(r.get_json()["session"]["dropped_frames"], 65)
+        store = self.app.config["AFTERWORD_STORAGE"]
+        store.set_kind(sid, "other", confidence=0.5, source="ai")
+        body = self.client.get(f"/other?session={sid}").get_data(as_text=True)
+        self.assertIn("lost about 3 s of audio", body)
+
+    def test_a_bad_count_is_refused(self):
+        for bad in (-1, "x", True):
+            r = self.client.post(
+                "/api/v1/sessions",
+                json={"id": "ab12_bad", "expected_count": 1, "dropped_frames": bad},
+            )
+            self.assertEqual(r.status_code, 400, bad)

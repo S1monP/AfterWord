@@ -232,6 +232,8 @@ def reader(listing: Listing, sess) -> dict[str, Any]:
         "processing": processing,
         "failed": sess.status == storage.STATUS_FAILED,
         "waiting_for_key": sess.waiting_for_key,
+        # Audio the recorder lost, in seconds (1024 samples at 22.05 kHz).
+        "lost_seconds": round(sess.dropped_frames * 1024 / 22050, 1),
         "retry_at": _retry_label(sess),
         "no_speech": sess.status == storage.STATUS_DONE and sess.status_detail == NO_SPEECH_DETAIL,
         "note": (sess.status_detail or "").capitalize()

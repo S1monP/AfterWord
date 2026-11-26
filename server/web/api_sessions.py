@@ -98,6 +98,11 @@ def api_create_session() -> Any:
                 "detail": "started_at must be ISO-8601",
             }
         ), 400
+    dropped = payload.get("dropped_frames", 0)
+    if isinstance(dropped, bool) or not isinstance(dropped, int) or dropped < 0:
+        return jsonify(
+            {"error": "invalid_payload", "detail": "dropped_frames must be a count"}
+        ), 400
     title = payload.get("title")
     if title is not None and not isinstance(title, str):
         return jsonify({"error": "invalid_payload", "detail": "title must be a string"}), 400
@@ -116,6 +121,9 @@ def api_create_session() -> Any:
     except ValueError as exc:
         return jsonify({"error": "invalid_payload", "detail": str(exc)}), 400
 
+    if dropped and dropped != sess.dropped_frames:
+        store.set_dropped_frames(session_id, dropped)
+        sess = store.get_session(session_id)
     # What the server has, so a device resuming an upload sends only
     # the rest (it skips a chunk whose size matches). Only while the
     # audio is not stitched: a stitched session is a finished upload, or
