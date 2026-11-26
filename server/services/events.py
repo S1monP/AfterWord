@@ -257,21 +257,13 @@ def suggest_match_confidence(
     # right). This matches the docstring.
     left_span = (start_dt - window_start).total_seconds()
     right_span = (end_dt - start_dt).total_seconds()
+    # Both spans are positive here: the pre-window is a fixed length, and
+    # a start after a zero-length event's end was refused above.
     if session_dt <= start_dt:
-        if left_span <= 0:
-            # Degenerate: event_start == window_start. Anything inside
-            # the pre-window scores 0.7; outside scores None.
-            return 0.7 if session_dt >= window_start else None
         pos = (session_dt - window_start).total_seconds() / left_span
-        pos = max(0.0, min(1.0, pos))
-        return 0.5 + 0.5 * pos
     else:
-        if right_span <= 0:
-            # Event start == event end: only an instant at event start.
-            return 1.0 if session_dt == start_dt else (0.5 if session_dt > window_start else None)
         pos = (end_dt - session_dt).total_seconds() / right_span
-        pos = max(0.0, min(1.0, pos))
-        return 0.5 + 0.5 * pos
+    return 0.5 + 0.5 * max(0.0, min(1.0, pos))
 
 
 # --- Service ----------------------------------------------------------------
