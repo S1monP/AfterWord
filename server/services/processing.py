@@ -22,9 +22,10 @@ Any exception short-circuits the pipeline to ``status='failed'`` with
 a useful ``status_detail`` so the user can see what went wrong and
 retry.
 
-The function is intentionally synchronous: the device blocks on the
-``/finish`` response, so we keep the conversation in one round-trip.
-A background-thread version can come later if the latency hurts.
+It runs on the background worker (web/pipeline.py), one recording at
+a time; ``/finish`` answers as soon as the audio is stitched. A
+recording without an API key waits instead (``WAITING_FOR_KEY``), and
+a failure in an AI step is retried by itself (``AUTO_RETRY_DELAYS``).
 
 The providers are injectable for tests; see
 :func:`run_post_finish_pipeline` for the contract.
@@ -185,19 +186,18 @@ def run_post_finish_pipeline(
     Tests that want to exercise just the classification or just
     the summary path can pass a different one for each.
 
-    With ``resume=True`` (used by the boot sweep for sessions
-    stranded by a server restart), steps whose artifact was
-    already persisted by a previous run are skipped: an existing
-    transcript artifact means the recording is not transcribed
-    again (the expensive step), an existing summary artifact means
-    summarisation is skipped. Statuses still walk the legal
-    transition chain so the transition guard stays satisfied. The
-    manual retry endpoint deliberately uses ``resume=False`` (full
-    redo).
+    With ``resume=True`` (the worker always resumes: after a restart,
+    a Retry, an automatic retry), steps whose artifact was already
+    persisted by a previous run are skipped: an existing transcript
+    artifact means the recording is not transcribed again (the
+    expensive step), an existing summary artifact means summarisation
+    is skipped. Statuses still walk the legal transition chain so the
+    transition guard stays satisfied. "Process again from scratch"
+    deletes the artifacts first (web.pipeline.reprocess).
 
     The pipeline walks these states:
 
-      1. ``transcribing``  → call transcript_provider.transcribe(wav)
+      1. ``transcribing``  → call transcript_provider.transcribe(audio)
       2. ``transcribed``   → store the transcript artifact
       3. ``classifying``   → call classifier.classify(transcript)
       4. ``summarising``   → call llm_provider.summarize(transcript, kind)

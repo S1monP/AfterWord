@@ -4,7 +4,7 @@ OpenRouter.
 The pipeline in :mod:`services.processing` calls these providers per
 session:
 
-1. A **transcription provider** — turns a WAV file into text.
+1. A **transcription provider** — turns the recording's audio into text.
    The concrete implementation is :class:`TranscriptionProvider`
    which uses the OpenRouter OpenAI-compatible transcription
    endpoint (``POST /api/v1/audio/transcriptions``). When the
@@ -1014,7 +1014,7 @@ TEXT_BASE_URL_ENV = "AFTERWORD_TEXT_BASE_URL"
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 # System prompt: keeps the model on task. We give the model the
-# four valid kinds and ask for a JSON object back. The confidence
+# valid kinds and ask for a JSON object back. The confidence
 # is the model's own 0..1 estimate.
 _CLASSIFY_SYSTEM_PROMPT = (
     "You classify audio transcripts into one of five kinds. "
@@ -1725,7 +1725,7 @@ class TextProvider(LLMProvider):
     """Classification / summarisation / extraction via the
     OpenRouter chat completions API.
 
-    The configured text model is asked to pick one of the four
+    The configured text model is asked to pick one of the
     recording kinds from a transcript and return a JSON object
     with ``kind`` and ``confidence``. The response is parsed
     defensively — see :func:`_parse_classify_response`.
