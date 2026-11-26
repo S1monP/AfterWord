@@ -108,6 +108,7 @@ select.field { padding-right: 28px; }
 .notice--bad { border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
 .notice--bad .notice__title { color: var(--danger); }
 .notice__title { display: block; font-weight: 600; color: var(--text); margin-bottom: 2px; }
+.notice__more { display: block; margin-top: 4px; }
 .skel { height: 12px; border-radius: 6px; background: var(--hi); margin: 10px 0; animation: skel 1.4s ease-in-out infinite; }
 @keyframes skel { 50% { opacity: .55; } }
 

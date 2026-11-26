@@ -111,7 +111,7 @@
           <div>
             <span class="notice__title">Processing failed</span>
             {{ reader.status_detail or "The AI could not finish this recording." }}
-            {% if reader.retry_at %}It is tried again by itself at {{ reader.retry_at }}.{% endif %}
+            {% if reader.retry_at %}<span class="notice__more">It is tried again by itself at {{ reader.retry_at }}.</span>{% endif %}
           </div>
           <button type="button" class="btn" data-retry="{{ s.id }}">{{ icon("retry", 15) }}Retry</button>
         </div>
