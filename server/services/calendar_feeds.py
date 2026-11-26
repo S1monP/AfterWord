@@ -31,7 +31,6 @@ import logging
 import re
 import socket
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -613,15 +612,21 @@ def start_scheduler(app) -> threading.Thread:
     """Sync due subscriptions every few minutes, in the background.
     ``app.config["AFTERWORD_SUBSCRIPTION_SYNC"] = False`` turns it off (tests)."""
 
+    from web.pipeline import stop_event
+
+    stop = stop_event(app)
+
     def run() -> None:
-        time.sleep(20)
+        if stop.wait(20):
+            return
         while True:
             if app.config.get("AFTERWORD_SUBSCRIPTION_SYNC", True):
                 try:
                     app.config["AFTERWORD_SUBSCRIPTIONS_SERVICE"].sync_due()
                 except Exception:  # pragma: no cover
                     log.exception("calendar sync failed")
-            time.sleep(300)
+            if stop.wait(300):
+                return
 
     t = threading.Thread(target=run, name="afterword-calendar-sync", daemon=True)
     t.start()

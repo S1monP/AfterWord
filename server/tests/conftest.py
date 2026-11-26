@@ -105,6 +105,11 @@ class LRTestCase(unittest.TestCase):
         self.client = self.app.test_client()
 
     def tearDown(self) -> None:
+        # Stop this app's background threads (worker, ticker, schedulers);
+        # otherwise they outlive the test and its temp folder.
+        from web.pipeline import stop_all_background
+
+        stop_all_background()
         # Release any per-thread SQLite handles by dropping the app.
         try:
             self.app.config["AFTERWORD_STORAGE"]._tls.conn.close()  # type: ignore[attr-defined]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import queue
 import threading
-import time
+import weakref
 
 from flask import Flask
 
@@ -221,9 +221,10 @@ def run_due_retries(app: Flask) -> list[str]:
 def _start_retry_ticker(app: Flask) -> threading.Thread:
     """Check for due automatic retries every minute (daemon)."""
 
+    stop = stop_event(app)
+
     def _tick() -> None:
-        while True:
-            time.sleep(60)
+        while not stop.wait(60):
             try:
                 run_due_retries(app)
             except Exception:  # pragma: no cover
@@ -232,6 +233,32 @@ def _start_retry_ticker(app: Flask) -> threading.Thread:
     t = threading.Thread(target=_tick, name="afterword-retry-ticker", daemon=True)
     t.start()
     return t
+
+
+#: Apps whose background threads run (so tests can stop them all).
+_RUNNING = weakref.WeakSet()
+
+
+def stop_event(app: Flask) -> threading.Event:
+    """Set when the app's background threads are to stop (tests stop
+    them after each test; the server runs until the process ends)."""
+    _RUNNING.add(app)
+    return app.config.setdefault("AFTERWORD_STOP", threading.Event())
+
+
+def stop_all_background() -> None:
+    """Stop the background threads of every app (tests)."""
+    for app in list(_RUNNING):
+        stop_background(app)
+    _RUNNING.clear()
+
+
+def stop_background(app: Flask) -> None:
+    """Stop the worker, the retry ticker and the other loops of ``app``."""
+    stop_event(app).set()
+    q = app.config.get("AFTERWORD_PIPELINE_QUEUE")
+    if q is not None:
+        q.put(None)
 
 
 def measure_missing_durations(app: Flask, *, pause_s: float = 1.0) -> int:
@@ -243,7 +270,8 @@ def measure_missing_durations(app: Flask, *, pause_s: float = 1.0) -> int:
         if sess.duration_s is None and sess.full_audio_size > 0:
             if processing.recording_seconds(store, sess.id) is not None:
                 done += 1
-            time.sleep(pause_s)
+            if stop_event(app).wait(pause_s):
+                break
     if done:
         log.info("measured the length of %d older recording(s)", done)
     return done
@@ -254,7 +282,8 @@ def _start_duration_backfill(app: Flask) -> threading.Thread | None:
     after start. Off with ``app.config["AFTERWORD_BACKFILL"] = False``."""
 
     def _run() -> None:
-        time.sleep(90)
+        if stop_event(app).wait(90):
+            return
         if app.config.get("AFTERWORD_BACKFILL", True):
             try:
                 measure_missing_durations(app)
@@ -279,6 +308,9 @@ def _start_pipeline_worker(app: Flask) -> threading.Thread:
     def _worker() -> None:
         while True:
             session_id = q.get()
+            if session_id is None:  # stop_background()
+                q.task_done()
+                return
             try:
                 store = app.config["AFTERWORD_STORAGE"]
                 providers = app.config["AFTERWORD_LLM_PROVIDERS"]

@@ -18,7 +18,6 @@ import datetime as _dt
 import logging
 import shutil
 import threading
-import time
 from pathlib import Path
 
 import storage
@@ -97,8 +96,13 @@ def start(app) -> threading.Thread | None:
     if cfg.backup_keep <= 0:
         return None
 
+    from web.pipeline import stop_event
+
+    stop = stop_event(app)
+
     def run() -> None:
-        time.sleep(120)  # let the server start first
+        if stop.wait(120):  # let the server start first
+            return
         while True:
             if app.config.get("AFTERWORD_BACKUPS", True):
                 try:
@@ -107,7 +111,8 @@ def start(app) -> threading.Thread | None:
                         backup_now(store, cfg)
                 except Exception:  # pragma: no cover  (keep the loop alive)
                     log.exception("backup failed")
-            time.sleep(_CHECK_S)
+            if stop.wait(_CHECK_S):
+                return
 
     t = threading.Thread(target=run, name="afterword-backup", daemon=True)
     t.start()
