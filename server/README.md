@@ -48,8 +48,11 @@ transcribed.
 
 Then open `http://localhost:8000`. By default the server only listens on
 this machine. For the recorder (or a phone) to reach it, set
-`AFTERWORD_HOST=0.0.0.0` and a password (`AFTERWORD_WEB_PASSWORD`): the
-server refuses to listen on the network without one. `SERVER_URL` in the
+`AFTERWORD_HOST=0.0.0.0`, a password (`AFTERWORD_WEB_PASSWORD`) and a
+device token (`AFTERWORD_DEVICE_TOKEN`, the same as `DEVICE_TOKEN` in the
+firmware's `secrets.h`): the server refuses to listen on the network
+without both, unless `AFTERWORD_ALLOW_OPEN=1` says the network is trusted.
+`SERVER_URL` in the
 firmware's `secrets.h` must point at this machine's LAN address
 (`ipconfig`), and on Windows the network must be set to **Private** or the
 firewall blocks port 8000.
@@ -64,9 +67,12 @@ AFTERWORD_TRUSTED_PROXY=127.0.0.1
 AFTERWORD_COOKIE_SECURE=1
 AFTERWORD_WEB_PASSWORD=...        # login for the web UI
 AFTERWORD_DEVICE_TOKEN=...        # = DEVICE_TOKEN in the firmware's secrets.h
+AFTERWORD_ALLOWED_HOSTS=notes.example.com   # the name the server answers to
+AFTERWORD_BACKUP_DIR=/srv/backups/afterword # outside data/: audio is copied too
 ```
 
-Use one process: the AI pipeline worker runs inside it.
+Use one process: the AI pipeline worker runs inside it. In the firmware,
+set `SERVER_URL` to the `https://` address and `ALLOW_PLAIN_HTTP 0`.
 
 ## Configuration
 
@@ -76,7 +82,10 @@ Relative paths are taken from the `server` folder.
 | Variable | Default | Purpose |
 |---|---|---|
 | `AFTERWORD_DATA_DIR` | `./data` | Database and audio |
-| `AFTERWORD_HOST` / `AFTERWORD_PORT` | `127.0.0.1` / `8000` | Bind address; anything but loopback needs a password |
+| `AFTERWORD_HOST` / `AFTERWORD_PORT` | `127.0.0.1` / `8000` | Bind address; anything but loopback needs a password and a device token |
+| `AFTERWORD_ALLOWED_HOSTS` | this PC | Names the server answers to (comma separated; `.example.com` covers subdomains). Unset: IP addresses, `localhost`, this PC's name and the mDNS name |
+| `AFTERWORD_MDNS_NAME` | off | `serve.py`: announce the server as `<name>.local` on the home network |
+| `AFTERWORD_EXTRA_PORTS` | — | `serve.py`: also listen on these ports (e.g. `80`, so the address needs no port) |
 | `AFTERWORD_TRANSCRIPTION_API_KEY` | — | OpenRouter key for transcription |
 | `AFTERWORD_TEXT_API_KEY` | — | OpenRouter key for the text model |
 | `AFTERWORD_TRANSCRIPTION_MODEL` | `microsoft/mai-transcribe-2` | Speaker labels need `verbose_json` support |
@@ -90,7 +99,7 @@ Relative paths are taken from the `server` folder.
 | `AFTERWORD_FFMPEG_PATH` | `ffmpeg` | ffmpeg binary |
 | `AFTERWORD_MAX_UPLOAD_BYTES` | 500 MB | Largest web upload; bigger requests get 413 |
 | `AFTERWORD_TIMEZONE` | `Europe/London` | Zone for times without an offset, and for display |
-| `AFTERWORD_DEVICE_TOKEN` | off | Device uploads need `Authorization: Bearer <token>` |
+| `AFTERWORD_DEVICE_TOKEN` | off | Device uploads need `Authorization: Bearer <token>`; required off loopback |
 | `AFTERWORD_WEB_PASSWORD` | off | Login for the web UI and the non-device API |
 | `AFTERWORD_SECRET` | generated | Login cookie key (else kept in `data/db/secret_key`) |
 | `AFTERWORD_COOKIE_SECURE` | off | Login cookie over HTTPS only |
@@ -98,6 +107,11 @@ Relative paths are taken from the `server` folder.
 | `AFTERWORD_TRUSTED_PROXY` | off | `serve.py`: trust X-Forwarded-* from this address |
 | `AFTERWORD_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR` |
 | `AFTERWORD_LOG_FILE` | console | Log to this file instead (rotated at 5 MB, 3 old files kept) |
+| `AFTERWORD_BACKUP_DIR` | `data/backups` | Daily copy of the database; outside `data/` the audio is mirrored there too |
+| `AFTERWORD_BACKUP_KEEP` | `7` | Database copies kept; `0` turns backups off |
+
+A time zone or number setting that cannot be read stops the server at
+start with a message, instead of failing on every page.
 
 Settings with the old `LR_` prefix (`LR_TEXT_API_KEY` and so on) are
 still read; the `AFTERWORD_` name wins when both are set.
@@ -188,17 +202,26 @@ All under `/api/v1/`. With `AFTERWORD_DEVICE_TOKEN` set, every call needs
 1. **Announce**: `POST /sessions`
 
    ```json
-   {"id": "1408_rec_2026-10-30T0111", "title": "rec_2026-10-30T0111",
+   {"id": "1408_rec_2026-10-30T011105", "title": "rec_2026-10-30T011105",
     "expected_count": 4, "sample_rate": 22050, "channels": 1,
-    "bits_per_sample": 16, "started_at": "2026-10-30T01:11:00"}
+    "bits_per_sample": 16, "started_at": "2026-10-30T01:11:05Z",
+    "dropped_frames": 0}
    ```
 
    `201` on create, `200` if the id exists (the original row is kept).
-   `started_at` without an offset is local time; it is stored in UTC.
+   `expected_count` is 1 to 500. `started_at` is UTC with a `Z` from
+   firmware 0.9; without an offset it is read as local time. The reply's
+   `"chunks": {"1": 2400123, ...}` lists the chunks already received (and
+   their sizes) while the audio is not stitched, so an interrupted upload
+   sends only the rest. `dropped_frames` is audio the recorder lost.
 2. **Chunks**: `PUT /sessions/<id>/chunks/<k>` for k = 1..N, body = raw
-   ADTS bytes. Re-sending a chunk is safe (written to a temp file, then
-   renamed). `200` stored, `404` unknown session, `409` session no longer
-   receiving.
+   ADTS bytes, at most 16 MB. Re-sending a chunk is safe (written to a
+   temp file, then renamed). `200` stored, `404` unknown session, `409`
+   session no longer receiving, `413` too large. Once the audio is
+   stitched, the same chunk again is a `200` (a lost finish reply), and a
+   different one is `409 {"error": "already_stored"}`: another recording
+   reused the id, and the device renames its folder and uploads it as a
+   new one.
 3. **Finish**: `POST /sessions/<id>/finish`
    - `200` with `reason: "stitched"` (or `"already_ready"` when repeated):
      the audio is stored, so the device may delete its copy. The AI
@@ -232,9 +255,12 @@ calendar event by start time.
   Voice memos and "other" recordings (including videos playing) suggest
   nothing.
 - **Command** recordings ("remind me to call the dentist tomorrow") only
-  file their request, without a link, and are then deleted: the
-  recording is not kept. One that filed nothing (probably misheard)
-  moves to Other instead.
+  file their request, without a link, and are then deleted, but only
+  when they are at most 2 minutes long and the label's confidence is at
+  least 0.8. Anything else (a lecture the model mislabelled, say), and
+  one that filed nothing (probably misheard), moves to Other instead.
+- Items once added are the user's: re-processing or moving a recording
+  never removes them.
 - Summaries are sized to the transcript (a few sentences for a short memo,
   headed sections for an hour-long lecture) and structured by kind. They
   are written in the recording's language if it is in
@@ -243,18 +269,28 @@ calendar event by start time.
   become notes: a note with the recording attached, whose text starts as
   the transcript and can be edited (the exact words stay under "What was
   said"). Deleting the note deletes the recording; moving the recording
-  to another page removes the note (`services/notes.py`).
+  to another page removes the note, unless it was written in: then it
+  stays as an ordinary note (`services/notes.py`).
 - A recording with no speech ends done ("no speech detected"), without a
   kind; it is listed on the Other page.
 - Changing a finished recording's kind by hand ("Move to" in its
   actions menu) rewrites its summary for the new kind, reusing the
   transcript.
-- After a server restart, sessions stranded mid-pipeline are requeued;
-  finished steps are not repeated.
-- A failed session (API error) stays failed and is listed on the Other
-  page; **Retry** there (`POST /api/v1/sessions/<id>/transcribe`) runs it
-  again. Other also lists recordings with no kind yet (still being
-  processed) and is where they are sorted by hand.
+- After a server restart, sessions stranded mid-pipeline (or left
+  ready) are requeued; finished steps are not repeated.
+- Without API keys a recording waits ("Waiting for an API key"): no
+  placeholder transcript, no kind. It is processed at the first start
+  with the keys set.
+- AI calls retry rate limits, overloads and network errors (after 2, 8
+  and 30 s). A recording that still fails is retried by itself after 10
+  minutes and again after an hour; the navigation shows how many failed
+  per page. **Retry** (`POST /api/v1/sessions/<id>/transcribe`) queues it
+  again at once and keeps what is stored (the transcript is not paid for
+  twice); **Process again from scratch** in the actions menu
+  (`{"from_scratch": true}`) makes everything again, and guesses the kind
+  again unless it was set by hand or by the calendar.
+- All-day calendar entries never claim a recording; of the events around
+  a recording's start the shortest wins.
 
 Every recording is read on one page: Lectures, Meetings, Notes (voice
 memos) or Other (everything else). Links to a recording (search results,
@@ -287,6 +323,24 @@ grouped; Enter or a click opens one.
   has to remember to update it.
 - **API:** `GET /api/v1/search?q=...` returns the groups with links.
 
+## Security
+
+For a server others can reach (see the VPS settings above):
+
+- **Where requests come from:** a request must name the server
+  (`AFTERWORD_ALLOWED_HOSTS`), and a browser request that changes
+  something must come from one of its own pages (Origin or Referer);
+  the recorder and scripts send neither.
+- **Login:** 5 wrong passwords from one address in 15 minutes (50 from
+  all) and logins wait until the window passes. **Log out everywhere**
+  in the menu ends every login; so does changing the password or
+  `AFTERWORD_SECRET`.
+- **Headers:** a Content-Security-Policy allowing scripts from the
+  server only (the pages have no inline scripts), no framing, no
+  content sniffing, no referrer to other sites, and HSTS behind HTTPS.
+- **Calendar links** are fetched only from public internet addresses
+  (also after redirects); **ffmpeg** reads uploads as local files only.
+
 ## Data
 
 ```
@@ -299,18 +353,26 @@ data/
     └── chunks/           only until stitched
 ```
 
-Deleting `data/` resets the server.
+Deleting `data/` resets the server. Once a day a copy of the database
+goes to `data/backups/` (see `AFTERWORD_BACKUP_DIR`), the newest 7 kept;
+to restore, stop the server and copy one over `db/metadata.db`.
 
 ## Troubleshooting
 
 - **The device cannot connect:** check `SERVER_URL`, the Windows network
   profile (Private), and that the server listens on `0.0.0.0`.
 - **`not starting: AFTERWORD_HOST=0.0.0.0 ...` in the log:** the server
-  is set to be reachable from other devices but has no password; set
-  `AFTERWORD_WEB_PASSWORD`.
+  is set to be reachable from other devices but has no password or no
+  device token; set `AFTERWORD_WEB_PASSWORD` and `AFTERWORD_DEVICE_TOKEN`
+  (or `AFTERWORD_ALLOW_OPEN=1` on a network you trust).
+- **`unknown_host` (400):** the server was reached by a name it does not
+  know; add it to `AFTERWORD_ALLOWED_HOSTS`.
+- **`cross_origin` (403):** a page on another site (or another port)
+  tried to change something here; requests must come from the server's
+  own pages.
 - **`Provider returned 400` on transcription:** the model rejected the
   audio or an option. MP3 is accepted by the default model; check
-  `AFTERWORD_TRANSCRIPTION_PROVIDER_OPTIONS` when changing models.
+  `AFTERWORD_TRANSCRIBE_PROVIDER_OPTIONS` when changing models.
 - **`404 ... unavailable for free`:** the text model's free tier was
   withdrawn; set `AFTERWORD_TEXT_MODEL`.
 - **Port 8000 in use:** set `AFTERWORD_PORT`.
