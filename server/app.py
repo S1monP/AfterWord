@@ -42,6 +42,7 @@ from web.pipeline import (  # noqa: F401
     _PIPELINE_LOCK,
     _PIPELINES_IN_FLIGHT,
     _enqueue_pipeline,
+    _start_duration_backfill,
     _start_pipeline_worker,
     _start_retry_ticker,
     sweep_stranded_sessions,
@@ -151,6 +152,7 @@ def create_app(config: config_mod.Config | None = None) -> Flask:
     )
     _start_pipeline_worker(app)
     _start_retry_ticker(app)
+    _start_duration_backfill(app)
     backup.start(app)
     calendar_feeds.start_scheduler(app)
     try:

@@ -580,3 +580,42 @@ class M8AddArtifactTests(LRTestCase):
 
         hits = search.search(store, "needle")["recording"]
         self.assertEqual([h.best["text"] for h in hits], ["second needle"])
+
+
+class ListingCostTests(LRTestCase):
+    def test_listing_needs_no_file_checks_once_audio_is_stitched(self):
+        from unittest import mock
+
+        store = self.app.config["AFTERWORD_STORAGE"]
+        for n in range(3):
+            sid = f"ab12_list{n}"
+            store.upsert_session(
+                sid,
+                title="x",
+                expected_count=1,
+                sample_rate=22050,
+                channels=1,
+                bits_per_sample=16,
+                started_at="2026-01-15T10:00:00Z",
+            )
+            store.write_chunk(sid, 1, self.make_wav(bytes([n]) * 100))
+            self.assertTrue(store.finish_session(sid).ok)
+        with mock.patch.object(type(store), "full_audio_path", side_effect=AssertionError("stat")):
+            sessions = store.list_sessions()
+        self.assertEqual([s.received_chunks for s in sessions], [1, 1, 1])
+        self.assertTrue(all(s.full_audio_size > 0 for s in sessions))
+
+    def test_a_preview_reads_only_the_start_of_a_transcript(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        store.upsert_session(
+            "ab12_head",
+            title="x",
+            expected_count=1,
+            sample_rate=22050,
+            channels=1,
+            bits_per_sample=16,
+            started_at="2026-01-15T10:00:00Z",
+        )
+        store.add_artifact("ab12_head", "transcript", "a" * 50_000)
+        self.assertEqual(len(store.artifact_head("ab12_head", "transcript", 100)), 100)
+        self.assertEqual(store.artifact_head("ab12_head", "summary"), "")

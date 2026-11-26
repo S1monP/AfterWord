@@ -276,9 +276,9 @@ def _gist(ctx: _Ctx, sess) -> str:
             text = summary["content"]
         if text:
             return _first_sentence(text)
-    transcript = ctx.store.get_artifact(sess.id, "transcript")
-    if transcript and transcript.get("content"):
-        lines = parse_transcript_lines(transcript["content"])
+    head = ctx.store.artifact_head(sess.id, "transcript")
+    if head:
+        lines = parse_transcript_lines(head)
         words = " ".join(line["text"] for line in lines[:3])
         if sess.kind == "voice_memo":
             return "“" + _first_sentence(words, 140) + "”"

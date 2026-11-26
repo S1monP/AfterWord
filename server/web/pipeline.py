@@ -234,6 +234,38 @@ def _start_retry_ticker(app: Flask) -> threading.Thread:
     return t
 
 
+def measure_missing_durations(app: Flask, *, pause_s: float = 1.0) -> int:
+    """Measure the length of recordings made before it was stored (one
+    at a time, gently: a decode each). Returns how many were measured."""
+    store = app.config["AFTERWORD_STORAGE"]
+    done = 0
+    for sess in store.list_sessions():
+        if sess.duration_s is None and sess.full_audio_size > 0:
+            if processing.recording_seconds(store, sess.id) is not None:
+                done += 1
+            time.sleep(pause_s)
+    if done:
+        log.info("measured the length of %d older recording(s)", done)
+    return done
+
+
+def _start_duration_backfill(app: Flask) -> threading.Thread | None:
+    """Run :func:`measure_missing_durations` once, in the background,
+    after start. Off with ``app.config["AFTERWORD_BACKFILL"] = False``."""
+
+    def _run() -> None:
+        time.sleep(90)
+        if app.config.get("AFTERWORD_BACKFILL", True):
+            try:
+                measure_missing_durations(app)
+            except Exception:  # pragma: no cover
+                log.exception("measuring recording lengths failed")
+
+    t = threading.Thread(target=_run, name="afterword-durations", daemon=True)
+    t.start()
+    return t
+
+
 def _start_pipeline_worker(app: Flask) -> threading.Thread:
     """Start the FIFO pipeline worker for ``app`` (one per app, daemon).
 

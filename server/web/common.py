@@ -283,7 +283,17 @@ def json_object() -> dict[str, Any]:
 
 def nav_context() -> dict[str, Any]:
     """What the navigation shows on every page: counts per page and the
-    courses with their number of lectures."""
+    courses with their number of lectures. Worked out once per request
+    (a page that renders several templates asks more than once)."""
+    if has_request_context() and "afterword_nav" in g:
+        return g.afterword_nav
+    nav = _nav_context()
+    if has_request_context():
+        g.afterword_nav = nav
+    return nav
+
+
+def _nav_context() -> dict[str, Any]:
     store = current_app_storage()
     counts = {"lecture": 0, "meeting": 0, "voice_memo": 0, "other": 0}
     failed = dict.fromkeys(counts, 0)
@@ -376,12 +386,15 @@ _STATUS_LABEL = {
 
 
 def _estimate_duration_seconds(session: storage.Session) -> float:
-    """Duration of a session's stitched audio via ffprobe.
+    """Duration of a session's stitched audio: the length measured by
+    the pipeline (stored on the session), else an ffprobe estimate.
 
-    Results are cached per (session id, file size) — the stitched
+    Estimates are cached per (session id, file size) — the stitched
     file never changes, so the probe runs once per file per process
     instead of once per list render.
     """
+    if session.duration_s is not None:
+        return session.duration_s
     if not session.full_audio_size or session.full_audio_size <= 8:
         return 0.0
     cache = _DURATION_CACHE

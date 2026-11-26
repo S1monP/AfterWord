@@ -83,6 +83,7 @@ class LRTestCase(unittest.TestCase):
         # scheduled backups.
         self.app.config["AFTERWORD_SUBSCRIPTION_SYNC"] = False
         self.app.config["AFTERWORD_BACKUPS"] = False
+        self.app.config["AFTERWORD_BACKFILL"] = False
         self.client = self.app.test_client()
 
     def tearDown(self) -> None:

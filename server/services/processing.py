@@ -245,6 +245,9 @@ def run_post_finish_pipeline(
             llm_provider = classifier
 
     full_path = ctx["full_path"]
+    # Its length, measured once (pages show it; the request-recording
+    # guard needs it).
+    recording_seconds(storage, session_id)
 
     # 0. Calendar time-match (no AI). Correlate the recording's
     # start with calendar events; on a match the kind, course, and

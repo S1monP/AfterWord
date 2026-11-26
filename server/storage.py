@@ -478,6 +478,9 @@ SCHEMA_ALTERS: tuple[str, ...] = (
     # sessions: audio frames the recorder lost while recording (its SD
     # card fell behind); each is 1024 samples, about 46 ms.
     "ALTER TABLE sessions ADD COLUMN dropped_frames INTEGER NOT NULL DEFAULT 0",
+    # sessions: size of full.aac, set when it is stitched, so listing
+    # recordings does not ask the file system for every one.
+    "ALTER TABLE sessions ADD COLUMN audio_bytes INTEGER",
     # events: an all-day entry (a date, not a time). Stored as local
     # noon to 23:59:59 of its days; never matched to recordings.
     "ALTER TABLE events ADD COLUMN all_day INTEGER NOT NULL DEFAULT 0",
@@ -941,6 +944,14 @@ class Storage:
             self._migrate_naive_started_at(conn)
             self._migrate_course_colors(conn)
             self._migrate_all_day_events(conn)
+            # Audio sizes of recordings stitched before audio_bytes.
+            for row in conn.execute("SELECT id FROM sessions WHERE audio_bytes IS NULL").fetchall():
+                full = self.full_audio_path(row["id"])
+                if full.exists():
+                    conn.execute(
+                        "UPDATE sessions SET audio_bytes = ? WHERE id = ?",
+                        (full.stat().st_size, row["id"]),
+                    )
             # Recordings matched before sessions.event_id: take the link
             # from the event.
             conn.execute(
@@ -1206,9 +1217,15 @@ class Storage:
         assert sess is not None
         return sess, True
 
+    #: A session row with its received-chunk count, in one query.
+    _SESSION_SELECT = (
+        "SELECT s.*, (SELECT COUNT(*) FROM chunks c WHERE c.session_id = s.id) "
+        "AS received_count FROM sessions s"
+    )
+
     def get_session(self, session_id: str) -> Session | None:
         with self._tx() as conn:
-            row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            row = conn.execute(f"{self._SESSION_SELECT} WHERE s.id = ?", (session_id,)).fetchone()
             if row is None:
                 return None
             return self._row_to_session(conn, row)
@@ -1216,17 +1233,23 @@ class Storage:
     def list_sessions(self) -> list[Session]:
         with self._tx() as conn:
             rows = conn.execute(
-                "SELECT * FROM sessions ORDER BY created_at DESC, rowid DESC"
+                f"{self._SESSION_SELECT} ORDER BY s.created_at DESC, s.rowid DESC"
             ).fetchall()
             return [self._row_to_session(conn, r) for r in rows]
 
     def _row_to_session(self, conn: sqlite3.Connection, row: sqlite3.Row) -> Session:
-        received = conn.execute(
-            "SELECT COUNT(*) AS c FROM chunks WHERE session_id = ?",
-            (row["id"],),
-        ).fetchone()["c"]
-        full_path = self.full_audio_path(row["id"])
-        full_size = full_path.stat().st_size if full_path.exists() else 0
+        keys = row.keys()
+        if "received_count" in keys:
+            received = row["received_count"]
+        else:
+            received = conn.execute(
+                "SELECT COUNT(*) AS c FROM chunks WHERE session_id = ?",
+                (row["id"],),
+            ).fetchone()["c"]
+        full_size = row["audio_bytes"] if "audio_bytes" in keys else None
+        if full_size is None:  # not stitched yet, or from before the column
+            full_path = self.full_audio_path(row["id"])
+            full_size = full_path.stat().st_size if full_path.exists() else 0
         return Session(
             id=row["id"],
             course_id=row["course_id"],
@@ -1747,6 +1770,17 @@ class Storage:
             "model": row["model"],
             "created_at": row["created_at"],
         }
+
+    def artifact_head(self, session_id: str, kind: str, chars: int = 2000) -> str:
+        """The first ``chars`` characters of an artifact ("" if none): for
+        a preview, without loading an hour-long transcript."""
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT substr(content, 1, ?) FROM artifacts WHERE session_id = ? AND kind = ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (chars, session_id, kind),
+            ).fetchone()
+        return row[0] if row else ""
 
     def add_artifact(
         self,
@@ -2412,6 +2446,8 @@ class Storage:
                     full_audio_size=0,
                 )
             self.set_duration(session_id, None)  # new audio; measure again
+            with self._tx() as conn:
+                conn.execute("UPDATE sessions SET audio_bytes = ? WHERE id = ?", (size, session_id))
             self.update_status(
                 session_id,
                 STATUS_READY,
