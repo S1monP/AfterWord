@@ -20,8 +20,17 @@
       });
     return s;
   }
+  // What the editor does not format itself is still kept as written: a
+  // list item's indent (data-depth), fenced code (<pre>), quotes, and lines
+  // that followed each other without a blank line (data-tight: a table, a
+  // soft line break), so saving never rewrites the Markdown around them.
+  function depthOf(indent) { return Math.min(4, Math.floor(indent.replace(/\t/g, "  ").length / 2)); }
+  function liOpen(depth, done) {
+    return "<li" + (done ? " data-done" : "") +
+      (depth ? ' data-depth="' + depth + '" style="margin-left: ' + depth * 1.5 + 'em"' : "") + ">";
+  }
   function mdToHtml(md) {
-    var out = [], list = null;
+    var out = [], list = null, fence = null, prev = "";
     function close() { if (list) { out.push("</" + list.tag + ">"); list = null; } }
     function open(tag, cls) {
       if (list && list.tag === tag && list.cls === cls) return;
@@ -29,25 +38,40 @@
       out.push("<" + tag + (cls ? ' class="' + cls + '"' : "") + ">");
       list = { tag: tag, cls: cls };
     }
+    function endFence() {
+      out.push('<pre data-lang="' + AW.esc(fence.lang) + '"><code>' + AW.esc(fence.lines.join("\n")) + "</code></pre>");
+      fence = null;
+    }
     String(md || "").replace(/\r/g, "").split("\n").forEach(function (line) {
       var m;
-      if (!line.trim()) { close(); return; }
-      if ((m = line.match(/^\s*[-*] \[( |x|X)\] ?(.*)$/))) {
+      if (fence) { if (/^\s*```/.test(line)) endFence(); else fence.lines.push(line); return; }
+      if ((m = line.match(/^\s*```(.*)$/))) { close(); fence = { lang: m[1].trim(), lines: [] }; prev = ""; return; }
+      if (!line.trim()) { close(); prev = ""; return; }
+      if ((m = line.match(/^(\s*)[-*] \[( |x|X)\] ?(.*)$/))) {
         open("ul", "checklist");
-        out.push("<li" + (m[1] !== " " ? " data-done" : "") + ">" + (inline(m[2]) || "<br>") + "</li>");
+        out.push(liOpen(depthOf(m[1]), m[2] !== " ") + (inline(m[3]) || "<br>") + "</li>");
+        prev = "";
         return;
       }
-      if ((m = line.match(/^\s*[-*] (.*)$/))) { open("ul", ""); out.push("<li>" + (inline(m[1]) || "<br>") + "</li>"); return; }
-      if ((m = line.match(/^\s*\d+[.)] (.*)$/))) { open("ol", ""); out.push("<li>" + (inline(m[1]) || "<br>") + "</li>"); return; }
+      if ((m = line.match(/^(\s*)[-*] (.*)$/))) { open("ul", ""); out.push(liOpen(depthOf(m[1])) + (inline(m[2]) || "<br>") + "</li>"); prev = ""; return; }
+      if ((m = line.match(/^(\s*)\d+[.)] (.*)$/))) { open("ol", ""); out.push(liOpen(depthOf(m[1])) + (inline(m[2]) || "<br>") + "</li>"); prev = ""; return; }
       close();
       if ((m = line.match(/^(#{1,6})\s+(.*)$/))) {
         var h = m[1].length <= 2 ? "h2" : "h3";
         out.push("<" + h + ">" + inline(m[2]) + "</" + h + ">");
+        prev = "";
         return;
       }
-      out.push("<p>" + inline(line) + "</p>");
+      if ((m = line.match(/^>\s?(.*)$/))) {
+        out.push("<blockquote" + (prev === "q" ? " data-tight" : "") + ">" + (inline(m[1]) || "<br>") + "</blockquote>");
+        prev = "q";
+        return;
+      }
+      out.push("<p" + (prev === "p" ? " data-tight" : "") + ">" + inline(line) + "</p>");
+      prev = "p";
     });
     close();
+    if (fence) endFence();   // a fence never closed: keep its lines anyway
     return out.join("");
   }
   // "** bold **" isn't Markdown: the marks go round the words, the spaces outside.
@@ -72,23 +96,36 @@
   }
   function htmlToMd(root) {
     var blocks = [];
+    // A tight block continues the one before it on the next line.
+    function add(text, tight) {
+      if (tight && blocks.length) blocks[blocks.length - 1] += "\n" + text;
+      else blocks.push(text);
+    }
     root.childNodes.forEach(function (n) {
       if (n.nodeType === 3) { if (n.nodeValue.trim()) blocks.push(n.nodeValue.trim()); return; }
       if (n.nodeType !== 1) return;
-      var t = n.tagName;
+      var t = n.tagName, tight = n.hasAttribute("data-tight");
       if (t === "H1" || t === "H2") { var h2 = inlineMd(n).trim(); if (h2) blocks.push("## " + h2); }
       else if (/^H[3-6]$/.test(t)) { var h3 = inlineMd(n).trim(); if (h3) blocks.push("### " + h3); }
-      else if (t === "UL" || t === "OL") {
+      else if (t === "PRE") {
+        blocks.push("```" + (n.getAttribute("data-lang") || "") + "\n" + n.textContent.replace(/\n$/, "") + "\n```");
+      } else if (t === "BLOCKQUOTE") {
+        var q = inlineMd(n).split("\n").map(function (l) { return "> " + l.trim(); }).join("\n");
+        add(q, tight);
+      } else if (t === "UL" || t === "OL") {
         var check = n.classList.contains("checklist"), i = 0;
         var items = Array.prototype.map.call(n.children, function (li) {
           i++;
           var text = inlineMd(li).replace(/\n+/g, " ").trim();
-          if (check) return "- [" + (li.hasAttribute("data-done") ? "x" : " ") + "] " + text;
-          return (t === "OL" ? i + ". " : "- ") + text;
+          var pad = new Array(+(li.getAttribute("data-depth") || 0) + 1).join("  ");
+          if (check) return pad + "- [" + (li.hasAttribute("data-done") ? "x" : " ") + "] " + text;
+          return pad + (t === "OL" ? i + ". " : "- ") + text;
         });
         if (items.length) blocks.push(items.join("\n"));
       } else {
-        inlineMd(n).split("\n").forEach(function (line) { if (line.trim()) blocks.push(line.trim()); });
+        inlineMd(n).split("\n").forEach(function (line, k) {
+          if (line.trim()) add(line.trim(), tight || k > 0);
+        });
       }
     });
     return blocks.join("\n\n");

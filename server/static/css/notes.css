@@ -53,6 +53,10 @@
 .ned__body ul, .ned__body ol { margin: 0 0 8px; padding-left: 22px; }
 .ned__body li { margin-bottom: 3px; }
 .ned__body a { color: var(--accent); text-decoration: underline; }
+/* Kept as written (notes.js): quotes, code, lines that belong together. */
+.ned__body blockquote { margin: 0 0 8px; padding-left: 12px; border-left: 3px solid var(--seam); color: var(--muted); }
+.ned__body pre { margin: 0 0 8px; padding: 8px 10px; border-radius: var(--r-md); background: var(--hi); overflow-x: auto; font-family: var(--mono); font-size: 13px; }
+.ned__body :is(p, blockquote):has(+ [data-tight]) { margin-bottom: 0; }
 .ned__body code { font-family: var(--mono); font-size: .92em; padding: 1px 4px; border-radius: 4px; background: var(--hi); }
 .ned__body ul.checklist { list-style: none; padding-left: 0; }
 .ned__body ul.checklist > li { position: relative; padding-left: 28px; }
