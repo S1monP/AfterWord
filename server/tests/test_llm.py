@@ -26,7 +26,6 @@ from services.llm import (
     LLMHTTPError,
     TextProvider,
     TranscriptionProvider,
-    _build_multipart_body,
     _parse_classify_response,
 )
 from tests.conftest import skip_without_ffmpeg
@@ -102,44 +101,6 @@ def _write_real_wav(path_dir, name="real.wav", rate=10, channels=1, bits=16, dat
     p = path_dir / name
     p.write_bytes(header + data[:usable])
     return p
-
-
-# --- Multipart builder ------------------------------------------------------
-
-
-class MultipartBuilderTests(unittest.TestCase):
-    def test_builds_body_with_file_and_fields(self):
-        body = _build_multipart_body(
-            file_field="file",
-            filename="x.wav",
-            content=b"AAAA",
-            content_type="audio/wav",
-            fields={"model": "openai/whisper-large-v3"},
-            boundary="BOUND",
-        )
-        text = body.decode("ascii")
-        # Field part.
-        self.assertIn('name="model"', text)
-        self.assertIn("openai/whisper-large-v3", text)
-        # File part with the right headers.
-        self.assertIn('name="file"', text)
-        self.assertIn('filename="x.wav"', text)
-        self.assertIn("Content-Type: audio/wav", text)
-        # File payload is present.
-        self.assertIn("AAAA", text)
-        # Boundary terminator.
-        self.assertTrue(text.rstrip().endswith("--BOUND--"))
-
-    def test_body_is_bytes(self):
-        b = _build_multipart_body(
-            "f",
-            "x",
-            b"x",
-            "text/plain",
-            {},
-            "B",
-        )
-        self.assertIsInstance(b, bytes)
 
 
 # --- Transcription provider ----------------------------------------------------
@@ -1271,14 +1232,6 @@ class DefaultProvidersTests(unittest.TestCase):
             p = TextProvider("k", http_transport=_fake(200, body, capture))
         p.classify("x")
         self.assertEqual(capture["url"], llm.OPENROUTER_CHAT_URL)
-
-    def test_get_provider_default(self):
-        llm.default_providers(
-            transcription_key="",
-            text_key="",
-        )
-        p = llm.get_provider("transcript")
-        self.assertEqual(p.name, "noop")
 
 
 if __name__ == "__main__":

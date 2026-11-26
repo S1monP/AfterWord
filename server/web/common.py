@@ -24,7 +24,6 @@ from markupsafe import Markup, escape
 
 import search
 import services
-import services.classification
 import services.courses
 import services.events
 import services.llm
@@ -58,11 +57,6 @@ def current_app_events_service() -> services.events.EventsService:
 def current_app_subscriptions_service():
     """The calendar subscriptions service (services/calendar_feeds.py)."""
     return current_app.config["AFTERWORD_SUBSCRIPTIONS_SERVICE"]
-
-
-def current_app_classification_service() -> services.classification.ClassificationService:
-    """Pull the ClassificationService off the active Flask app."""
-    return current_app.config["AFTERWORD_CLASSIFICATION_SERVICE"]
 
 
 def current_app_courses_service() -> services.courses.CoursesService:

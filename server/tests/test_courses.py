@@ -220,38 +220,6 @@ class CourseSessionRelationTests(LRTestCase):
         with self.assertRaises(ValueError):
             self._store().set_session_course(sid, "nope")
 
-    def test_list_sessions_by_course_returns_only_matching(self):
-        c = self._svc().create(name="X")
-        a = _seed_session(self, course_id=c.id)
-        b = _seed_session(self, course_id=None)
-        rows = self._store().list_sessions_by_course(c.id)
-        ids = {r.id for r in rows}
-        self.assertIn(a, ids)
-        self.assertNotIn(b, ids)
-
-    def test_list_sessions_by_course_with_none_returns_uncategorised(self):
-        a = _seed_session(self, course_id=None)
-        b = _seed_session(self, course_id=None)
-        # This third one is status='receiving' so it must NOT match
-        # the default filter. Use it to verify the filter excludes
-        # non-ready sessions.
-        c = _seed_session(self, status="receiving", course_id=None)
-        rows = self._store().list_sessions_by_course(None)
-        ids = {r.id for r in rows}
-        self.assertIn(a, ids)
-        self.assertIn(b, ids)
-        self.assertNotIn(c, ids)
-
-    def test_count_sessions_by_course(self):
-        c = self._svc().create(name="X")
-        _seed_session(self, course_id=c.id)
-        _seed_session(self, course_id=c.id)
-        _seed_session(self, course_id=None)
-        self.assertEqual(
-            self._store().count_sessions_by_course(c.id),
-            2,
-        )
-
 
 class GetArtifactTests(LRTestCase):
     def test_get_artifact_returns_none_when_empty(self):

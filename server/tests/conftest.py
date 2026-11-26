@@ -17,7 +17,6 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import config as config_mod  # noqa: E402
-import storage  # noqa: E402
 from app import create_app  # noqa: E402
 from services import llm as _llm  # noqa: E402
 
@@ -53,6 +52,25 @@ class StubAI(_llm.LLMProvider):
 # with skipUnless(HAS_FFMPEG) guarding the tests that require it.
 FFMPEG_PATH = shutil.which("ffmpeg") or "ffmpeg-nonexistent-test-binary"
 HAS_FFMPEG = shutil.which("ffmpeg") is not None
+
+
+def make_wav_bytes(sample_rate: int, channels: int, bits_per_sample: int, payload: bytes) -> bytes:
+    """Raw PCM ``payload`` in a canonical 44-byte WAV header."""
+    import struct
+
+    block_align = channels * (bits_per_sample // 8)
+    header = b"RIFF" + struct.pack("<I", 36 + len(payload)) + b"WAVEfmt "
+    header += struct.pack(
+        "<IHHIIHH",
+        16,
+        1,
+        channels,
+        sample_rate,
+        sample_rate * block_align,
+        block_align,
+        bits_per_sample,
+    )
+    return header + b"data" + struct.pack("<I", len(payload)) + payload
 
 
 def skip_without_ffmpeg(test_item):
@@ -111,7 +129,7 @@ class LRTestCase(unittest.TestCase):
         self.app.config["AFTERWORD_LLM_PROVIDERS"] = {"transcript": StubAI(), "text": StubAI()}
 
     def make_wav(self, payload: bytes = b"\x00\x00\x00\x00" * 64) -> bytes:
-        return storage.make_wav_bytes(22050, 1, 32, payload)
+        return make_wav_bytes(22050, 1, 32, payload)
 
     def make_aac_bytes(self, seconds: float = 1.0) -> bytes:
         """Real ADTS AAC produced from a tiny WAV via ffmpeg.
@@ -120,7 +138,7 @@ class LRTestCase(unittest.TestCase):
         """
         from services import transcode as tx
 
-        wav = storage.make_wav_bytes(
+        wav = make_wav_bytes(
             22050,
             1,
             32,

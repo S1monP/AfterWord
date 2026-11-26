@@ -29,7 +29,6 @@ import os
 import re
 import shutil
 import sqlite3
-import struct
 import threading
 import time
 import uuid
@@ -180,7 +179,6 @@ MAX_EXPECTED_CHUNKS = 500
 #: 2.4 MB). Not a limit of write_chunk: a web upload is stored as one
 #: chunk of any length.
 MAX_CHUNK_BYTES = 16 * 1024 * 1024
-WAV_HEADER_SIZE = 44
 
 
 # Sentinel for "argument was not passed" in update methods where
@@ -492,111 +490,6 @@ SCHEMA_ALTERS: tuple[str, ...] = (
     # because it was created at table-creation time. Future columns
     # go here.
 )
-
-
-# ---------------------------------------------------------------------------
-# WAV helpers (pure functions; usable from tests)
-# ---------------------------------------------------------------------------
-
-
-def _validate_wav_header(header: bytes) -> None:
-    if len(header) < 12:
-        raise ValueError("WAV header too short")
-    if header[0:4] != b"RIFF" or header[8:12] != b"WAVE":
-        raise ValueError("not a RIFF/WAVE file")
-
-
-def _parse_wav_header(header: bytes) -> tuple[int, int, int]:
-    """Returns (sample_rate, channels, bits_per_sample) from the fmt chunk.
-
-    Uses the chunk walker so it works with files that have extra chunks
-    (LIST, JUNK, INFO, bext, etc.) between ``fmt `` and ``data``.
-    """
-    _validate_wav_header(header)
-    fmt = _find_chunk(header, b"fmt ")
-    if fmt is None:
-        raise ValueError("WAV has no 'fmt ' chunk")
-    if len(fmt) < 16:
-        raise ValueError("'fmt ' chunk too short")
-    channels = struct.unpack_from("<H", fmt, 2)[0]
-    sample_rate = struct.unpack_from("<I", fmt, 4)[0]
-    bits_per_sample = struct.unpack_from("<H", fmt, 14)[0]
-    return sample_rate, channels, bits_per_sample
-
-
-def _find_chunk(data: bytes, chunk_id: bytes) -> bytes | None:
-    """Return the payload of the first ``chunk_id`` in a RIFF stream.
-
-    Handles arbitrary padding between chunks (RIFF chunks are
-    word-aligned: each chunk's data is padded with a zero byte if its
-    declared size is odd). Returns ``None`` if the chunk is not found.
-    """
-    if len(data) < 12:
-        return None
-    pos = 12  # skip RIFF header
-    while pos + 8 <= len(data):
-        if data[pos : pos + 4] != chunk_id:
-            size = struct.unpack_from("<I", data, pos + 4)[0]
-            pos += 8 + size + (size & 1)  # word-aligned
-            continue
-        size = struct.unpack_from("<I", data, pos + 4)[0]
-        start = pos + 8
-        end = start + size
-        if end > len(data):
-            return data[start:]  # truncated; return what we have
-        return data[start:end]
-    return None
-
-
-def _wav_data_chunk_size(data: bytes) -> int:
-    """Return the size of the ``data`` chunk's payload, or 0 if not found."""
-    pos = 12
-    while pos + 8 <= len(data):
-        size = struct.unpack_from("<I", data, pos + 4)[0]
-        if data[pos : pos + 4] == b"data":
-            return size
-        pos += 8 + size + (size & 1)
-    return 0
-
-
-def _wav_data_offset(data: bytes) -> int | None:
-    """Return the byte offset of the ``data`` chunk payload, or None."""
-    pos = 12
-    while pos + 8 <= len(data):
-        if data[pos : pos + 4] == b"data":
-            return pos + 8
-        size = struct.unpack_from("<I", data, pos + 4)[0]
-        pos += 8 + size + (size & 1)
-    return None
-
-
-def _build_wav_header(
-    sample_rate: int, channels: int, bits_per_sample: int, data_size: int
-) -> bytes:
-    """Build a canonical 44-byte PCM WAV header (little-endian)."""
-    byte_rate = sample_rate * channels * (bits_per_sample // 8)
-    block_align = channels * (bits_per_sample // 8)
-    riff_size = 36 + data_size
-    header = bytearray(44)
-    header[0:4] = b"RIFF"
-    struct.pack_into("<I", header, 4, riff_size)
-    header[8:12] = b"WAVE"
-    header[12:16] = b"fmt "
-    struct.pack_into("<I", header, 16, 16)
-    struct.pack_into("<H", header, 20, 1)
-    struct.pack_into("<H", header, 22, channels)
-    struct.pack_into("<I", header, 24, sample_rate)
-    struct.pack_into("<I", header, 28, byte_rate)
-    struct.pack_into("<H", header, 32, block_align)
-    struct.pack_into("<H", header, 34, bits_per_sample)
-    header[36:40] = b"data"
-    struct.pack_into("<I", header, 40, data_size)
-    return bytes(header)
-
-
-def make_wav_bytes(sample_rate: int, channels: int, bits_per_sample: int, payload: bytes) -> bytes:
-    """Wrap raw PCM ``payload`` in a fresh WAV header. Useful in tests."""
-    return _build_wav_header(sample_rate, channels, bits_per_sample, len(payload)) + payload
 
 
 # ---------------------------------------------------------------------------
@@ -1416,10 +1309,6 @@ class Storage:
     # equivalent; the LLM matches sessions to events, not the other way.
     EVENT_KINDS: frozenset[str] = frozenset({"lecture", "meeting", "other"})
 
-    # Allowed values for events.source. ``manual`` is created in the UI,
-    # ``ical_import`` is bulk-imported from a .ics file.
-    EVENT_SOURCES: frozenset[str] = frozenset({"manual", "ical_import"})
-
     def set_kind(
         self,
         session_id: str,
@@ -1611,55 +1500,6 @@ class Storage:
             created_at=row["created_at"],
         )
 
-    def list_sessions_by_course(
-        self,
-        course_id: str | None,
-        *,
-        status: str | list[str] | None = "ready",
-        kind: str | None = None,
-    ) -> list[Session]:
-        """List sessions under a given course (or NULL course when
-        ``course_id is None``), newest first.
-
-        Filters by ``status`` (defaults to "ready") and optionally by
-        ``kind``. ``status`` may be a single value, an iterable of
-        values (any of which may match), or ``None`` to skip the
-        filter. Used by the /lectures and /meetings sidebars; after
-        M8 the post-finish pipeline can leave a session in
-        ``status='done'`` (or in transient ``transcribing``/
-        ``transcribed``/``classifying`` states), so callers
-        typically pass a list of "ready" + "done".
-
-        Accepts the legacy string ``"ready"`` for backwards
-        compatibility with callers written before the M8 pipeline.
-        """
-        clauses: list[str] = []
-        params: list[Any] = []
-        if course_id is None:
-            clauses.append("course_id IS NULL")
-        else:
-            clauses.append("course_id = ?")
-            params.append(course_id)
-        if status is not None:
-            if isinstance(status, str):
-                clauses.append("status = ?")
-                params.append(status)
-            else:
-                # Iterable of statuses: use IN (...).
-                placeholders = ",".join("?" for _ in status)
-                clauses.append(f"status IN ({placeholders})")
-                params.extend(status)
-        if kind is not None:
-            clauses.append("kind = ?")
-            params.append(kind)
-        where_sql = "WHERE " + " AND ".join(clauses)
-        with self._tx() as conn:
-            rows = conn.execute(
-                f"SELECT * FROM sessions {where_sql} ORDER BY created_at DESC, id DESC",
-                params,
-            ).fetchall()
-        return [self._row_to_session(conn, r) for r in rows]
-
     def set_session_course(
         self,
         session_id: str,
@@ -1728,20 +1568,6 @@ class Storage:
         sess = self.get_session(session_id)
         assert sess is not None
         return sess
-
-    def count_sessions_by_course(self, course_id: str) -> int:
-        """How many ready + done sessions are linked to this
-        course. Shown next to the course name in the /lectures
-        sidebar. After M8, finished sessions can be in
-        ``status='done'`` (pipeline ran) as well as ``ready``
-        (pipeline was a no-op), so we count both.
-        """
-        with self._tx() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS c FROM sessions WHERE course_id = ? AND status IN (?, ?)",
-                (course_id, STATUS_READY, STATUS_DONE),
-            ).fetchone()
-        return int(row["c"])
 
     def get_artifact(
         self,

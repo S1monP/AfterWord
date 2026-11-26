@@ -280,21 +280,6 @@ class ServiceStubTests(unittest.TestCase):
             "EventsService.__init__ should take (self, store)",
         )
 
-    def test_classification_service_is_real(self) -> None:
-        """The constructor takes a Storage instance; manual override
-        works against the real DB. Full coverage lives in
-        ``tests/test_classification.py``."""
-        import inspect
-
-        from services.classification import ClassificationService
-
-        sig = inspect.signature(ClassificationService.__init__)
-        self.assertGreaterEqual(
-            len(sig.parameters),
-            2,
-            "ClassificationService.__init__ should take (self, store)",
-        )
-
     def test_events_kinds_constant(self) -> None:
         from services.events import KINDS
 

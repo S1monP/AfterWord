@@ -25,7 +25,6 @@ import config as config_mod
 import logsetup
 import security
 import services
-import services.classification
 import services.courses
 import services.events
 import services.llm
@@ -80,9 +79,6 @@ def create_app(config: config_mod.Config | None = None) -> Flask:
     from services import calendar_feeds
 
     app.config["AFTERWORD_SUBSCRIPTIONS_SERVICE"] = calendar_feeds.SubscriptionsService(
-        app.config["AFTERWORD_STORAGE"]
-    )
-    app.config["AFTERWORD_CLASSIFICATION_SERVICE"] = services.classification.ClassificationService(
         app.config["AFTERWORD_STORAGE"]
     )
     app.config["AFTERWORD_COURSES_SERVICE"] = services.courses.CoursesService(

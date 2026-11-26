@@ -174,12 +174,6 @@ class LLMConfigError(LLMError):
 
 
 @dataclass
-class Deadline:
-    text: str
-    due: str | None = None  # ISO-8601 date if the model could extract one
-
-
-@dataclass
 class Summary:
     text: str
     key_points: list[str] = field(default_factory=list)
@@ -188,8 +182,6 @@ class Summary:
     sections: list[dict] = field(default_factory=list)
     #: A short name for the recording ("Entropy and the second law").
     title: str = ""
-    deadlines: list[Deadline] = field(default_factory=list)
-    topics: list[str] = field(default_factory=list)
 
 
 # --- Abstract base ---------------------------------------------------------
@@ -345,45 +337,9 @@ FFMPEG_TIMEOUT_S = 600
 FFMPEG_PROBE_TIMEOUT_S = 10
 
 #: Valid recording kinds the classifier can return.
-#: Mirrors ``storage.RECORDING_KINDS`` and
-#: ``services.classification.VALID_KINDS``; kept here to avoid an
-#: import cycle.
+#: Mirrors ``storage.RECORDING_KINDS``; kept here to avoid an import
+#: cycle.
 VALID_KINDS: frozenset[str] = frozenset({"lecture", "voice_memo", "meeting", "command", "other"})
-
-
-def _build_multipart_body(
-    file_field: str,
-    filename: str,
-    content: bytes,
-    content_type: str,
-    fields: dict[str, str],
-    boundary: str,
-) -> bytes:
-    """Build a multipart/form-data body for an HTTP POST.
-
-    Stdlib-only; avoids a dependency on ``requests``. The caller
-    picks a stable ``boundary`` so the body is reproducible in
-    tests.
-    """
-    lines: list[bytes] = []
-    for k, v in fields.items():
-        lines.append(f"--{boundary}".encode("ascii"))
-        lines.append(f'Content-Disposition: form-data; name="{k}"'.encode("ascii"))
-        lines.append(b"")
-        lines.append(v.encode("utf-8"))
-    # File part.
-    lines.append(f"--{boundary}".encode("ascii"))
-    lines.append(
-        f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"'.encode(
-            "ascii"
-        )
-    )
-    lines.append(f"Content-Type: {content_type}".encode("ascii"))
-    lines.append(b"")
-    lines.append(content)
-    lines.append(f"--{boundary}--".encode("ascii"))
-    lines.append(b"")
-    return b"\r\n".join(lines)
 
 
 def _read_env_int(name: str, default: int) -> int:
@@ -2081,13 +2037,3 @@ def default_providers(
             TextProvider(txt_key, http_transport=http_transport) if txt_key else _NoOpProvider()
         ),
     }
-
-
-# Backward-compatible aliases for the pre-rename class names.
-OpenRouterProvider = TranscriptionProvider
-MiniMaxProvider = TextProvider
-
-
-def get_provider(name: str = "transcript") -> LLMProvider:
-    """Convenience accessor. Defaults to the transcript provider."""
-    return default_providers().get(name) or _NoOpProvider()

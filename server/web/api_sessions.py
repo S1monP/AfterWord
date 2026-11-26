@@ -12,15 +12,12 @@ from typing import Any
 
 from flask import Blueprint, abort, current_app, jsonify, request, send_file
 
-import services
-import services.classification
 import storage
 import timeutil
 from services import processing, transcode
 from web.common import (
     _default_title_from_iso,
     _normalise_title,
-    current_app_classification_service,
     current_app_storage,
     current_app_text_provider,
     current_app_transcript_provider,
@@ -452,56 +449,6 @@ def api_set_kind(session_id: str) -> Any:
     except ValueError as exc:
         return jsonify({"error": "invalid_payload", "detail": str(exc)}), 400
     return jsonify({"session": sess.to_api_dict()})
-
-
-@bp.post("/api/v1/sessions/<session_id>/classify")
-def api_classify_session(session_id: str) -> Any:
-    """LLM classify a single session.
-
-    Looks up the session's most recent ``transcript`` artifact
-    and asks the configured text model (via OpenRouter when
-    ``AFTERWORD_TEXT_API_KEY`` is set, no-op otherwise) for a
-    kind + confidence. On success the kind is persisted on
-    the session.
-
-    Returns one of:
-
-    * ``200`` ``{"kind": "lecture", "confidence": 0.9,
-      "reason": "classified"}`` on success.
-    * ``200`` ``{"kind": null, "confidence": null,
-      "reason": "llm_not_implemented"}`` if the session has
-      no transcript yet (so the LLM can't classify) or the
-      provider is the no-op.
-    * ``404`` if the session is unknown.
-    """
-    if current_app_storage().get_session(session_id) is None:
-        return jsonify({"error": "not_found"}), 404
-    outcome = current_app_classification_service().classify_session(
-        session_id,
-        classifier=current_app_text_provider(),
-    )
-    if outcome is None:
-        return jsonify(
-            {
-                "kind": None,
-                "confidence": None,
-                "reason": services.classification.LLM_NOT_IMPLEMENTED,
-            }
-        )
-    kind, confidence = outcome
-    sess = current_app_storage().set_kind(
-        session_id,
-        kind,
-        confidence=confidence,
-        source="ai",
-    )
-    return jsonify(
-        {
-            "kind": sess.kind,
-            "confidence": sess.kind_confidence,
-            "reason": "classified",
-        }
-    )
 
 
 @bp.post("/api/v1/sessions/<session_id>/title")

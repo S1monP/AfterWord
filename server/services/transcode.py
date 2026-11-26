@@ -20,7 +20,6 @@ import re
 import shutil
 import struct
 import subprocess
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -489,28 +488,3 @@ def transcode_for_stt(
         ffmpeg_path=ffmpeg_path,
         timeout_sec=timeout_sec,
     )
-
-
-def ingest_audio_file(
-    src: Path,
-    *,
-    ffmpeg_path: str = "ffmpeg",
-    work_dir: Path | None = None,
-) -> tuple[Path, AudioFormat]:
-    """Ensure ``src`` is canonical AAC; transcode if not.
-
-    Returns ``(aac_path, sniffed_format)`` where ``aac_path`` is the
-    final canonical AAC file. If transcoding was needed, the returned
-    path is a new file in ``work_dir`` (or a temp dir); if not, it's
-    ``src`` itself. Caller cleans up the returned path if it's not
-    ``src``.
-    """
-    fmt = sniff_format(src)
-    if is_canonical_aac(fmt):
-        return src, fmt
-
-    work = Path(work_dir) if work_dir else Path(tempfile.mkdtemp(prefix="afterword-tx-"))
-    work.mkdir(parents=True, exist_ok=True)
-    dst = work / f"{src.stem}.aac"
-    transcode_to_aac(src, dst, ffmpeg_path=ffmpeg_path)
-    return dst, fmt
