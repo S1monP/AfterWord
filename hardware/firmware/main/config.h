@@ -11,7 +11,7 @@
 #include "secrets.h"
 #endif
 
-#define FW_VERSION              "0.8.0-dev"
+#define FW_VERSION              "0.9.0-dev"
 
 // -----------------------------------------------------------------------------
 //  Pins (ESP32-S3-DevKitC-1 N16R8 -- unchanged from the Arduino firmware)
@@ -59,20 +59,23 @@
 #define SD_MOUNT                "/sdcard"
 #define SESSION_START_FILE      "start.txt"
 // Chunks per session folder the sync step handles (5 min each; pauses add
-// chunks too).
-#define SYNC_MAX_CHUNKS         128
+// chunks too).  The server takes at most 500 per session.
+#define SYNC_MAX_CHUNKS         500
+// A recording does not start with less free space than this on the card
+// (about 50 minutes of audio); below LOW_FREE_MB the log warns.
+#define MIN_FREE_MB             25
+#define LOW_FREE_MB             500
 
 // -----------------------------------------------------------------------------
 //  WiFi
 // -----------------------------------------------------------------------------
 #define MAX_SAVED_NETWORKS      5
-// The setup portal's own network. Set your own password in secrets.h
-// (WPA2: 8 to 63 characters); the default is only a placeholder.
+// The setup portal's own network.  Its password: AP_PASSWORD from
+// secrets.h (WPA2: 8 to 63 characters); without one, each device makes up
+// its own on first use, keeps it, and prints it on the serial log when the
+// portal opens (portal.c).
 #ifndef AP_SSID
 #define AP_SSID                 "AfterWord-Setup"
-#endif
-#ifndef AP_PASSWORD
-#define AP_PASSWORD             "afterword-setup"
 #endif
 #define AP_PORTAL_TIMEOUT_S     300
 #define WIFI_TRY_MS             10000       // per network, per attempt
@@ -92,6 +95,13 @@
 // Sent as "Authorization: Bearer <token>" when non-empty.
 #ifndef DEVICE_TOKEN
 #define DEVICE_TOKEN            ""
+#endif
+// Over plain http:// the device cannot tell the real server from any host
+// answering at SERVER_URL, and the token and audio cross the network in
+// the clear.  Allowed for the home network; set ALLOW_PLAIN_HTTP 0 in
+// secrets.h once SERVER_URL is https://, and an http:// URL is refused.
+#ifndef ALLOW_PLAIN_HTTP
+#define ALLOW_PLAIN_HTTP        1
 #endif
 
 #define HTTP_TIMEOUT_MS         30000

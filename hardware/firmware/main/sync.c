@@ -5,6 +5,7 @@
 
 #include <dirent.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -17,9 +18,11 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_random.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "session_info.h"
 #include "storage.h"
 #include "timesync.h"
 #include "ui.h"
@@ -29,6 +32,7 @@ static const char *TAG = "sync";
 
 #define MAX_FOLDERS     16
 #define RESP_CAP        1024
+#define ANNOUNCE_RESP_CAP 8192          // the reply lists the chunks received
 #define IO_BLOCK        4096
 #define HTTP_NO_CONNECT (-2)            // http_request: server unreachable
 
@@ -40,6 +44,13 @@ static volatile bool  s_recording;
 static volatile int64_t s_next_us = INT64_MAX;
 static volatile bool  s_busy;           // a sweep is running
 static volatile bool  s_sd_error;       // a card read failed during the sweep
+// From the last announce reply: the byte size of each chunk (1-based server
+// index) the server already has, -1 for none.  A chunk of the same size is
+// not sent again, so an interrupted upload continues where it stopped.
+static int32_t        s_have[SYNC_MAX_CHUNKS + 1];
+// The last chunk PUT was refused with "already_stored": the server keeps a
+// different recording under this id.
+static bool           s_already_stored;
 
 // The chunks of one session as found on the SD.  Local numbers can have
 // gaps; the server wants 1..N, so server index k is the k-th smallest local
@@ -59,13 +70,17 @@ typedef struct {
 // One request.  Body comes from `body` or is streamed from `file`.  Returns
 // the HTTP status, HTTP_NO_CONNECT when the server cannot be reached, or
 // -1 on any other transport error / abort.  The response body (up to
-// RESP_CAP-1 bytes) is left NUL-terminated in `resp`.
+// resp_cap-1 bytes) is left NUL-terminated in `resp`.
 static int http_request(esp_http_client_method_t method, const char *path,
                         const char *content_type, const char *body,
-                        FILE *file, long file_size, char *resp, int timeout_ms) {
+                        FILE *file, long file_size, char *resp, int resp_cap,
+                        int timeout_ms) {
     char url[192];
     snprintf(url, sizeof(url), "%s%s", SERVER_URL, path);
     resp[0] = '\0';
+    if (!ALLOW_PLAIN_HTTP && strncmp(url, "https:", 6) != 0) {
+        return -1;                              // see ALLOW_PLAIN_HTTP in config.h
+    }
 
     esp_http_client_config_t cfg = {
         .url = url,
@@ -113,7 +128,7 @@ static int http_request(esp_http_client_method_t method, const char *path,
 
     if (esp_http_client_fetch_headers(c) < 0) goto out;
     status = esp_http_client_get_status_code(c);
-    int n = esp_http_client_read_response(c, resp, RESP_CAP - 1);
+    int n = esp_http_client_read_response(c, resp, resp_cap - 1);
     resp[n > 0 ? n : 0] = '\0';
 out:
     esp_http_client_close(c);
@@ -121,20 +136,40 @@ out:
     return status;
 }
 
+// Fills s_have from the announce reply's "chunks": {"<index>": <bytes>}.
+static void read_have(const char *resp) {
+    for (int k = 0; k <= SYNC_MAX_CHUNKS; k++) s_have[k] = -1;
+    cJSON *j = cJSON_Parse(resp);
+    const cJSON *chunks = cJSON_GetObjectItem(j, "chunks");
+    const cJSON *it;
+    int n = 0;
+    cJSON_ArrayForEach(it, chunks) {
+        int k = it->string ? atoi(it->string) : 0;
+        if (k >= 1 && k <= SYNC_MAX_CHUNKS && cJSON_IsNumber(it)) {
+            s_have[k] = (int32_t)it->valuedouble;
+            n++;
+        }
+    }
+    cJSON_Delete(j);
+    if (n) ESP_LOGI(TAG, "server already has %d chunk(s)", n);
+}
+
 // Returns the HTTP status (200/201 = announced), or HTTP_NO_CONNECT / -1.
-static int announce(const char *id, const char *title, int expected, const char *started_at) {
-    static char resp[RESP_CAP];
-    char body[320];
+static int announce(const char *id, const char *title, int expected, const char *started_at,
+                    unsigned long dropped) {
+    static char resp[ANNOUNCE_RESP_CAP];
+    char body[360];
     // Provenance only: the format the encoder produced (16-bit PCM in).
     snprintf(body, sizeof(body),
              "{\"id\":\"%s\",\"title\":\"%s\",\"expected_count\":%d,"
              "\"sample_rate\":%d,\"channels\":1,\"bits_per_sample\":16,"
-             "\"started_at\":\"%s\"}",
-             id, title, expected, SAMPLE_RATE, started_at);
+             "\"started_at\":\"%s\",\"dropped_frames\":%lu}",
+             id, title, expected, SAMPLE_RATE, started_at, dropped);
     int st = http_request(HTTP_METHOD_POST, "/api/v1/sessions", "application/json",
-                          body, NULL, 0, resp, HTTP_ANNOUNCE_TIMEOUT_MS);
+                          body, NULL, 0, resp, sizeof(resp), HTTP_ANNOUNCE_TIMEOUT_MS);
     if (st == 200 || st == 201) {
         ESP_LOGI(TAG, "announce %s -> %d (%d chunks)", id, st, expected);
+        read_have(resp);
     } else if (st != HTTP_NO_CONNECT) {
         ESP_LOGW(TAG, "announce %s failed: %d %s", id, st, resp);
     }
@@ -167,8 +202,9 @@ static int put_chunk(const char *id, int index, const char *file_path) {
     snprintf(path, sizeof(path), "/api/v1/sessions/%s/chunks/%d", id, index);
     int64_t t0 = esp_timer_get_time();
     int code = http_request(HTTP_METHOD_PUT, path, "audio/aac", NULL, f, st.st_size, resp,
-                            HTTP_TIMEOUT_MS);
+                            sizeof(resp), HTTP_TIMEOUT_MS);
     fclose(f);
+    s_already_stored = code == 409 && strstr(resp, "\"already_stored\"") != NULL;
     if (code == 200) {
         ESP_LOGI(TAG, "chunk %d: %ld B in %lld ms", index, (long)st.st_size,
                  (esp_timer_get_time() - t0) / 1000);
@@ -185,7 +221,8 @@ static finish_t finish(const char *id, int *missing, int max) {
     static char resp[RESP_CAP];
     char path[128];
     snprintf(path, sizeof(path), "/api/v1/sessions/%s/finish", id);
-    int st = http_request(HTTP_METHOD_POST, path, NULL, NULL, NULL, 0, resp, HTTP_TIMEOUT_MS);
+    int st = http_request(HTTP_METHOD_POST, path, NULL, NULL, NULL, 0, resp, sizeof(resp),
+                          HTTP_TIMEOUT_MS);
     cJSON *j = cJSON_Parse(resp);
 
     finish_t r = FIN_FAIL;
@@ -268,55 +305,83 @@ static const char *base_name(const char *path) {
     return b ? b + 1 : path;
 }
 
-// started_at, in local wall-clock time like the folder names.  Timed folders
-// carry it in their name.  An untimed one (rec_nt...) has a start.txt of
-// "<boot> <us since boot>", which only converts to a time on that same boot
-// once the clock is set; the result is then written back as "T <time>" so a
-// later reboot keeps it.  "" makes the server use the upload time.
-static void started_at_for(const char *folder, char *out, size_t cap) {
-    out[0] = '\0';
-    int Y, Mo, D, H, Mi;
-    if (sscanf(base_name(folder), "rec_%4d-%2d-%2dT%2d%2d", &Y, &Mo, &D, &H, &Mi) == 5) {
-        snprintf(out, cap, "%04d-%02d-%02dT%02d:%02d:00", Y, Mo, D, H, Mi);
-        return;
-    }
-    char p[128], line[48], iso[24];
+// The session's start file (format in session_info.h).
+static void read_start(const char *folder, start_info_t *si) {
+    char p[128], text[160];
     snprintf(p, sizeof(p), "%s/" SESSION_START_FILE, folder);
+    text[0] = '\0';
     FILE *f = fopen(p, "r");
-    if (!f) return;
-    bool got = fgets(line, sizeof(line), f) != NULL;
-    fclose(f);
-    if (!got) return;
-    if (sscanf(line, "T %23s", iso) == 1) {
-        strlcpy(out, iso, cap);
-        return;
-    }
-    unsigned long boot = 0;
-    long long start_us = 0;
-    if (!time_valid() || sscanf(line, "%lu %lld", &boot, &start_us) != 2 ||
-        boot != app_boot_id()) {
-        return;
-    }
-    time_t start = time(NULL) - (time_t)((esp_timer_get_time() - start_us) / 1000000);
-    struct tm t;
-    localtime_r(&start, &t);
-    strftime(out, cap, "%Y-%m-%dT%H:%M:%S", &t);
-    f = fopen(p, "w");
     if (f) {
-        fprintf(f, "T %s\n", out);
+        size_t n = fread(text, 1, sizeof(text) - 1, f);
+        text[n] = '\0';
         fclose(f);
     }
+    session_info_parse(text, si);
+}
+
+static void write_start(const char *folder, const start_info_t *si) {
+    char p[128], text[160];
+    snprintf(p, sizeof(p), "%s/" SESSION_START_FILE, folder);
+    session_info_format(si, text, sizeof(text));
+    FILE *f = fopen(p, "w");
+    if (!f) return;
+    fputs(text, f);
+    fclose(f);
+}
+
+// started_at for the announce: the start file's time; else, for a folder from
+// before firmware 0.9, the local time in its name; else, for an untimed one
+// (rec_nt...), its boot-relative start, which only converts to a time on that
+// same boot once the clock is set -- the result is then written back so a
+// later reboot keeps it.  "" makes the server use the upload time.
+static void started_at_for(const char *folder, char *out, size_t cap, unsigned long *dropped) {
+    out[0] = '\0';
+    start_info_t si;
+    read_start(folder, &si);
+    if (dropped) *dropped = si.dropped;
+    if (si.iso[0]) {
+        strlcpy(out, si.iso, cap);
+        return;
+    }
+    if (session_name_time(base_name(folder), out, cap)) return;
+    if (!si.has_boot || !time_valid() || si.boot != app_boot_id()) return;
+    time_t start = time(NULL) - (time_t)((esp_timer_get_time() - si.start_us) / 1000000);
+    struct tm u;
+    gmtime_r(&start, &u);
+    strftime(si.iso, sizeof(si.iso), "%Y-%m-%dT%H:%M:%SZ", &u);
+    strlcpy(out, si.iso, cap);
+    write_start(folder, &si);
+}
+
+static sess_result_t sync_folder(const char *folder, bool may_rename);
+
+// The server keeps a different recording under this folder's id (the name
+// came round again, e.g. after the clock was set back).  Renaming the folder
+// gives the recording a new id; it is then uploaded under that.
+static sess_result_t rename_and_sync(const char *folder) {
+    static char renamed[300];
+    snprintf(renamed, sizeof(renamed), "%s_%04u", folder, (unsigned)(esp_random() % 9000 + 1000));
+    if (storage_exists(renamed) || rename(folder, renamed) != 0) {
+        ESP_LOGE(TAG, "%s: name taken on the server, and renaming failed", folder);
+        return SESS_FAILED;
+    }
+    ESP_LOGW(TAG, "%s: the server has another recording with this name; uploading it as %s",
+             base_name(folder), base_name(renamed));
+    return sync_folder(renamed, false);
 }
 
 // SESS_DONE when the session was confirmed and deleted; SESS_OFFLINE when
 // the server could not be reached (the sweep stops: the rest would fail
 // the same way).
-static sess_result_t sync_session(const char *folder) {
+static sess_result_t sync_session(const char *folder) { return sync_folder(folder, true); }
+
+static sess_result_t sync_folder(const char *folder, bool may_rename) {
     static session_chunks_t sc;
     if (!list_chunks(folder, &sc)) return SESS_FAILED;
     if (sc.legacy_wav) return SESS_FAILED;          // see storage_recover()
     if (sc.overflow) {
-        ESP_LOGW(TAG, "%s: more than %d chunks, skipping", folder, SYNC_MAX_CHUNKS);
+        ESP_LOGE(TAG, "%s: more than %d chunks; the server cannot take it", folder,
+                 SYNC_MAX_CHUNKS);
         return SESS_FAILED;
     }
     if (sc.count == 0) {
@@ -331,13 +396,14 @@ static sess_result_t sync_session(const char *folder) {
     uint8_t mac[6];
     esp_efuse_mac_get_default(mac);
     char id[80], started_at[32];
+    unsigned long dropped = 0;
     snprintf(id, sizeof(id), "%02x%02x_%s", mac[4], mac[5], name);
-    started_at_for(folder, started_at, sizeof(started_at));
+    started_at_for(folder, started_at, sizeof(started_at), &dropped);
     const int expected = sc.count;
     ESP_LOGI(TAG, "session %s: %d chunk(s), started_at=%s", id, expected,
              started_at[0] ? started_at : "(upload time)");
 
-    int st = announce(id, name, expected, started_at);
+    int st = announce(id, name, expected, started_at, dropped);
     if (st == HTTP_NO_CONNECT) return SESS_OFFLINE;
     if (!announced(st)) return SESS_FAILED;
 
@@ -345,14 +411,24 @@ static sess_result_t sync_session(const char *folder) {
     for (int k = 1; k <= expected; k++) {
         if (s_abort) return SESS_FAILED;
         chunk_path(folder, sc.local[k - 1], path, sizeof(path));
+        // Already on the server from an earlier, interrupted upload.
+        struct stat fs;
+        if (s_have[k] >= 0 && stat(path, &fs) == 0 && (int32_t)fs.st_size == s_have[k]) {
+            continue;
+        }
         st = put_chunk(id, k, path);
         if (st == HTTP_NO_CONNECT) return SESS_OFFLINE;
+        if (st == 409 && s_already_stored) {
+            return may_rename ? rename_and_sync(folder) : SESS_FAILED;
+        }
         if (st != 200) {
             if (s_abort) return SESS_FAILED;
             // 404/409: the server lost or moved on from the session (e.g. a
             // restart).  Re-announce once and retry this chunk.
-            if (!announced(announce(id, name, expected, started_at))) return SESS_FAILED;
-            if (put_chunk(id, k, path) != 200) return SESS_FAILED;
+            if (!announced(announce(id, name, expected, started_at, dropped))) return SESS_FAILED;
+            st = put_chunk(id, k, path);
+            if (st == 409 && s_already_stored && may_rename) return rename_and_sync(folder);
+            if (st != 200) return SESS_FAILED;
         }
     }
 
@@ -395,7 +471,7 @@ static void sweep(void) {
     // not only the ones this sweep gets to: it stops at the first
     // unreachable server, and a reboot before the next one would lose them.
     char ignored[32];
-    for (int i = 0; i < n; i++) started_at_for(folders[i], ignored, sizeof(ignored));
+    for (int i = 0; i < n; i++) started_at_for(folders[i], ignored, sizeof(ignored), NULL);
     ui_set_syncing(true);
     int done = 0;
     bool offline = false;

@@ -10,6 +10,7 @@ idf_component_register(
         "dns_server.c"
         "timesync.c"
         "sync.c"
+        "session_info.c"
     INCLUDE_DIRS "."
     REQUIRES
         esp_driver_gpio

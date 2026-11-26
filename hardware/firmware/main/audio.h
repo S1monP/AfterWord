@@ -28,3 +28,6 @@ void audio_stop(void);
 
 // True after an SD write/open failure during the current session.
 bool audio_has_error(void);
+// Audio frames (1024 samples, ~46 ms) lost since audio_start because the
+// card fell behind.
+uint32_t audio_dropped_frames(void);

@@ -27,6 +27,9 @@ void storage_recover(void);
 
 bool storage_exists(const char *path);
 
+// Free space on the card in MB (UINT32_MAX if it cannot be read).
+uint32_t storage_free_mb(void);
+
 // "<digits><ext>" -> the number, or 0 when the name does not fit (so
 // "3.aac.tmp" and "start.txt" are not chunks).
 uint16_t storage_chunk_number(const char *name, const char *ext);
