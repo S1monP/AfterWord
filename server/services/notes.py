@@ -1,14 +1,9 @@
-"""Notes service: independent of recordings, markdown-rendered.
+"""Notes service: independent of recordings, written in Markdown.
 
-The service owns three concerns the storage layer doesn't:
-
-* Input validation (title length, body size, control characters).
-* Markdown rendering and HTML sanitisation: ``markdown`` renders,
-  then a ``bleach`` allowlist cleans the HTML, so a ``<script>`` in a
-  note never runs.
-* Synchronising ``body_html`` when ``body_md`` changes. The storage
-  layer keeps the two fields side-by-side so list views don't have
-  to render on every read.
+The service owns what the storage layer doesn't: input validation
+(title length, body size, control characters). The Markdown is
+rendered in the browser (static/js/notes.js), which escapes the text
+before it adds any formatting, so the server keeps only the source.
 
 The service is constructed with a :class:`storage.Storage` instance
 so it can be tested without a Flask app. Routes get the service via
@@ -19,9 +14,6 @@ from __future__ import annotations
 
 import re
 import uuid
-
-import bleach
-import markdown as _md
 
 import storage
 from storage import Note
@@ -84,71 +76,6 @@ def _validate_source_ref(source_ref: object) -> str | None:
     return source_ref
 
 
-# --- Markdown rendering -----------------------------------------------------
-
-# ``markdown.Markdown`` with no extensions: renders core markdown
-# (headings, paragraphs, lists, links, code, blockquotes, emphasis).
-# Raw HTML in the source is NOT escaped by the markdown library in
-# 3.x — we have to sanitise the rendered output ourselves with bleach.
-# The allowlist covers everything the markdown library can emit, so
-# legitimate content passes through unchanged.
-_md_renderer = _md.Markdown()
-
-_ALLOWED_TAGS: list[str] = [
-    "a",
-    "abbr",
-    "acronym",
-    "b",
-    "blockquote",
-    "br",
-    "code",
-    "em",
-    "h1",
-    "h2",
-    "h3",
-    "h4",
-    "h5",
-    "h6",
-    "hr",
-    "i",
-    "img",
-    "li",
-    "ol",
-    "p",
-    "pre",
-    "s",
-    "strong",
-    "sub",
-    "sup",
-    "u",
-    "ul",
-]
-_ALLOWED_ATTRS: dict[str, list[str]] = {
-    "a": ["href", "title", "rel"],
-    "img": ["src", "alt", "title"],
-}
-_ALLOWED_PROTOCOLS: list[str] = ["http", "https", "mailto"]
-
-
-def render_html(body_md: str) -> str:
-    """Render markdown to safe HTML.
-
-    The output is suitable for direct insertion into a template.
-    Raw HTML in the source is sanitised: tags not in the allowlist
-    are escaped, dangerous protocols (e.g. ``javascript:``) are
-    stripped, and unsafe attributes are removed.
-    """
-    _md_renderer.reset()
-    raw = _md_renderer.convert(body_md or "")
-    return bleach.clean(
-        raw,
-        tags=_ALLOWED_TAGS,
-        attributes=_ALLOWED_ATTRS,
-        protocols=_ALLOWED_PROTOCOLS,
-        strip=False,
-    )
-
-
 # --- Service ----------------------------------------------------------------
 
 
@@ -173,13 +100,11 @@ class NotesService:
         source = _validate_source(source)
         source_ref = _validate_source_ref(source_ref)
         course_id = self._validate_course(course_id)
-        body_html = render_html(body_md)
         note_id = uuid.uuid4().hex
         return self._store.create_note(
             note_id,
             title=title,
             body_md=body_md,
-            body_html=body_html,
             source=source,
             source_ref=source_ref,
             course_id=course_id,
@@ -208,19 +133,16 @@ class NotesService:
             raise KeyError(note_id)
         new_title: str | None = None
         new_body: str | None = None
-        new_body_html: str | None = None
         if title is not None:
             new_title = _validate_title(title)
         if body_md is not None:
             new_body = _validate_body(body_md)
-            new_body_html = render_html(new_body)
         if course_id is not storage._UNSET:
             course_id = self._validate_course(course_id)
         return self._store.update_note(
             note_id,
             title=new_title,
             body_md=new_body,
-            body_html=new_body_html,
             pinned=pinned,
             course_id=course_id,
         )

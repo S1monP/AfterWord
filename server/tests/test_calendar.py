@@ -217,3 +217,61 @@ class EventFormTests(LRTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WeeklySeriesTests(LRTestCase):
+    """A weekly series can be changed or deleted from one event on."""
+
+    def setUp(self):
+        super().setUp()
+        self.svc = self.app.config["AFTERWORD_EVENTS_SERVICE"]
+        self.first, self.count = self.svc.create_recurring(
+            title="Algebra",
+            kind="lecture",
+            starts_at="2027-03-01T10:00",
+            ends_at="2027-03-01T11:00",
+            repeat_until="2027-03-29",
+        )
+
+    def _series(self):
+        return self.app.config["AFTERWORD_STORAGE"].series_from(self.first)
+
+    def test_the_events_of_a_series_share_an_id(self):
+        self.assertEqual(self.count, 5)
+        self.assertEqual(len(self._series()), 5)
+
+    def test_the_form_offers_the_series(self):
+        third = self._series()[2]
+        body = self.client.get(f"/events/{third.id}/edit").get_data(as_text=True)
+        self.assertIn("Also change the 2 later events", body)
+        self.assertIn("Delete this and later", body)
+
+    def test_changing_from_one_event_on_moves_the_later_ones_only(self):
+        events = self._series()
+        third = events[2]
+        r = self.client.post(
+            f"/events/{third.id}/edit",
+            data={
+                "title": "Algebra (new room)",
+                "kind": "lecture",
+                "starts_at": "2027-03-15T14:00",
+                "ends_at": "2027-03-15T15:30",
+                "apply_series": "1",
+            },
+        )
+        self.assertEqual(r.status_code, 302)
+        after = [self.svc.get(e.id) for e in events]
+        self.assertEqual([e.title for e in after][:2], ["Algebra", "Algebra"])
+        self.assertTrue(all(e.title == "Algebra (new room)" for e in after[2:]))
+        from timeutil import to_local
+
+        last = to_local(after[4].starts_at)
+        self.assertEqual((last.date().isoformat(), last.strftime("%H:%M")), ("2027-03-29", "14:00"))
+        self.assertEqual(to_local(after[4].ends_at).strftime("%H:%M"), "15:30")
+        self.assertEqual(to_local(after[0].starts_at).strftime("%H:%M"), "10:00")
+
+    def test_deleting_this_and_later(self):
+        events = self._series()
+        self.client.post(f"/events/{events[3].id}/delete", data={"series": "1"})
+        left = [e.id for e in events if self.svc.get(e.id) is not None]
+        self.assertEqual(left, [e.id for e in events[:3]])

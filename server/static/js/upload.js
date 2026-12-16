@@ -29,6 +29,13 @@
     drop.classList.toggle("has-file", !!chosen);
     if (!chosen) { submit.disabled = true; return; }
     nameEl.textContent = chosen.name;
+    // When it was recorded: the file's own date, as local time.
+    var started = form.querySelector("[data-started]");
+    if (started && chosen.lastModified) {
+      var d = new Date(chosen.lastModified), pad = function (n) { return (n < 10 ? "0" : "") + n; };
+      started.value = d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()) +
+        "T" + pad(d.getHours()) + ":" + pad(d.getMinutes());
+    }
     sizeEl.textContent = mb(chosen.size) + " · choose another";
     if (chosen.size > max) { showError("This file is " + mb(chosen.size) + "; the limit is " + mb(max) + "."); submit.disabled = true; return; }
     submit.disabled = false;
@@ -56,6 +63,8 @@
     data.append("file", chosen);
     var title = form.elements["title"].value.trim();
     if (title) data.append("title", title);
+    var startedAt = form.elements["started_at"] && form.elements["started_at"].value;
+    if (startedAt) data.append("started_at", startedAt);
     busy = true; submit.disabled = true; showError("");
     progress.hidden = false; bar.style.width = "0%"; progressText.textContent = "Uploading…";
     var xhr = new XMLHttpRequest();

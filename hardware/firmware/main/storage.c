@@ -87,6 +87,12 @@ bool storage_card_ok(void) {
     return s_card != NULL && sdmmc_get_status(s_card) == ESP_OK;
 }
 
+uint32_t storage_free_mb(void) {
+    uint64_t total = 0, free_bytes = 0;
+    if (esp_vfs_fat_info(SD_MOUNT, &total, &free_bytes) != ESP_OK) return UINT32_MAX;
+    return (uint32_t)(free_bytes / (1024 * 1024));
+}
+
 bool storage_exists(const char *path) {
     struct stat st;
     return stat(path, &st) == 0;

@@ -108,6 +108,7 @@ select.field { padding-right: 28px; }
 .notice--bad { border-color: color-mix(in srgb, var(--danger) 45%, transparent); }
 .notice--bad .notice__title { color: var(--danger); }
 .notice__title { display: block; font-weight: 600; color: var(--text); margin-bottom: 2px; }
+.notice__more { display: block; margin-top: 4px; }
 .skel { height: 12px; border-radius: 6px; background: var(--hi); margin: 10px 0; animation: skel 1.4s ease-in-out infinite; }
 @keyframes skel { 50% { opacity: .55; } }
 
@@ -153,6 +154,9 @@ select.field { padding-right: 28px; }
   background: var(--text); color: var(--bg); font-size: 13px; font-weight: 600; box-shadow: var(--shadow);
 }
 .toast button { padding: 4px 8px; color: var(--bg); font-weight: 700; text-decoration: underline; }
+/* Stays until dealt with (an expired login), above the passing toasts. */
+.toast--sticky { z-index: 91; bottom: 72px; background: var(--danger); color: var(--bg); }
+.toast--sticky .link { padding: 4px 8px; color: var(--bg); font-weight: 700; text-decoration: underline; white-space: nowrap; }
 
 /* --- Phone ---------------------------------------------------------- */
 @media (max-width: 899px) {

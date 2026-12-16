@@ -26,10 +26,11 @@ keys, so importing a file twice updates instead of duplicating.
 from __future__ import annotations
 
 import datetime as _dt
+import ipaddress
 import logging
 import re
+import socket
 import threading
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -73,12 +74,16 @@ class FeedEvent:
     ends_at: str | None
     location: str | None
     description: str | None
+    all_day: bool = False
 
 
 @dataclass
 class Feed:
     name: str
     events: list[FeedEvent]
+    #: Entries in the window, cancelled ones included: 0 with events
+    #: stored means the feed is probably broken, not cleared.
+    entries: int = 0
 
 
 @dataclass
@@ -119,16 +124,54 @@ def display_url(url: str) -> str:
     return parts.netloc + path + ("?…" if parts.query else "")
 
 
+def check_public(url: str) -> None:
+    """Refuse a link whose host is, or resolves to, an address on this
+    machine or a private network (loopback, 10.x, 192.168.x, link-local,
+    ...): the server would otherwise fetch from places only it can
+    reach, on behalf of whoever adds the subscription."""
+    host = urllib.parse.urlsplit(url).hostname
+    if not host:
+        raise FeedError("That link has no host name.")
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError) as exc:
+        raise FeedError(f"Couldn't find the calendar's server ({host}).") from exc
+    for info in infos:
+        ip = ipaddress.ip_address(str(info[4][0]).split("%", 1)[0])
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+            ip = ip.ipv4_mapped
+        if not ip.is_global or ip.is_multicast:
+            raise FeedError(
+                "That link points to this computer or a private network; "
+                "only calendars on the internet can be added."
+            )
+
+
+class _CheckedRedirects(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to another public http(s) address."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme not in ("http", "https"):
+            raise FeedError("The calendar link redirects somewhere that is not a web address.")
+        check_public(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_CheckedRedirects)
+
+
 def fetch(url: str) -> bytes:
+    url = normalise_url(url)
+    check_public(url)
     req = urllib.request.Request(
-        normalise_url(url),
+        url,
         headers={
             "User-Agent": "AfterWord calendar sync",
             "Accept": "text/calendar, */*;q=0.5",
         },
     )
     try:
-        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as resp:
+        with _OPENER.open(req, timeout=FETCH_TIMEOUT_S) as resp:
             data = resp.read(MAX_BYTES + 1)
     except urllib.error.HTTPError as exc:
         raise FeedError(
@@ -202,9 +245,12 @@ def parse(data: bytes, start: _dt.date, end: _dt.date, cap: int = MAX_EVENTS) ->
             dtend = comp.get("DTEND")
             ends = None
             if dtend is not None:
-                all_day = not isinstance(dtend.dt, _dt.datetime)
-                one_day = all_day and dtend.dt <= (dtstart.dt + _dt.timedelta(days=1))
-                ends = _utc(dtstart.dt if one_day else dtend.dt, end_of_day=one_day)
+                if not isinstance(dtend.dt, _dt.datetime):
+                    # All-day: DTEND is the day after the last one.
+                    last = max(dtstart.dt, dtend.dt - _dt.timedelta(days=1))
+                    ends = _utc(last, end_of_day=True)
+                else:
+                    ends = _utc(dtend.dt)
             elif comp.get("DURATION") is not None:
                 ends = starts + comp["DURATION"].dt
         except (AttributeError, TypeError, ValueError, OverflowError):
@@ -230,6 +276,7 @@ def parse(data: bytes, start: _dt.date, end: _dt.date, cap: int = MAX_EVENTS) ->
                 ends_at=_iso(ends) if ends else None,
                 location=_clean(comp.get("LOCATION"), 200),
                 description=description,
+                all_day=not isinstance(dtstart.dt, _dt.datetime),
             )
         )
         if len(events) > cap:
@@ -240,7 +287,7 @@ def parse(data: bytes, start: _dt.date, end: _dt.date, cap: int = MAX_EVENTS) ->
     # are left in.
     raw_name = re.sub(r"\\([,;\\])", r"\1", str(cal.get("X-WR-CALNAME", ""))).replace("\\n", " ")
     name = _clean(raw_name, 100) or ""
-    return Feed(name=name, events=events)
+    return Feed(name=name, events=events, entries=len(occurrences))
 
 
 # --- Courses ----------------------------------------------------------------------
@@ -276,9 +323,13 @@ def match_course(title: str, courses: list) -> str | None:
 # --- Applying a feed --------------------------------------------------------------
 
 
+def _has_recording(store: Storage, ev: Event) -> bool:
+    return bool(ev.matched_session_id) or bool(store.sessions_for_event(ev.id))
+
+
 def _changes(ev: Event, fe: FeedEvent) -> dict:
     out = {}
-    for f in ("title", "starts_at", "ends_at", "location", "description"):
+    for f in ("title", "starts_at", "ends_at", "location", "description", "all_day"):
         if getattr(ev, f) != getattr(fe, f):
             out[f] = getattr(fe, f)
     return out
@@ -388,14 +439,18 @@ class SubscriptionsService:
         sub = self._store.get_subscription(sub_id)
         if sub is None:
             raise KeyError(sub_id)
-        with self._lock:
-            self._store.update_subscription(sub.id, last_attempt_at=storage.now_iso())
-            try:
-                feed = self._read(sub.url)
-            except (FeedError, ValueError) as exc:
-                self._store.update_subscription(sub.id, last_error=str(exc))
-                raise FeedError(str(exc)) from exc
-            return self._apply_subscription(self._store.get_subscription(sub.id), feed)  # type: ignore[arg-type]
+        # The fetch can take seconds; it is not done under the lock.
+        self._store.update_subscription(sub.id, last_attempt_at=storage.now_iso())
+        try:
+            feed = self._read(sub.url)
+        except (FeedError, ValueError) as exc:
+            self._store.update_subscription(sub.id, last_error=str(exc))
+            raise FeedError(str(exc)) from exc
+        with self._lock, self._store.batch():
+            current = self._store.get_subscription(sub.id)
+            if current is None:  # deleted while it was being fetched
+                raise KeyError(sub_id)
+            return self._apply_subscription(current, feed)
 
     def sync_due(self, every: _dt.timedelta = SYNC_EVERY) -> None:
         """Sync each subscription not tried in the last ``every``."""
@@ -457,16 +512,20 @@ class SubscriptionsService:
                 source=SOURCE_SUB,
                 source_ref=fe.key,
                 subscription_id=sub.id,
+                all_day=fe.all_day,
                 course_id=sub.course_id or match_course(fe.title, courses),
             )
             result.added += 1
-        # Gone from the feed (or cancelled): remove it, but only inside
-        # the window; older events are history and stay.
-        window_start = _iso(
-            _utc(_dt.datetime.combine(timeutil.local_today() - WINDOW_BACK, _dt.time()))
-        )
-        for key, ev in existing.items():
-            if key not in seen and ev.starts_at >= window_start:
+        # Gone from the feed (or cancelled): an upcoming event goes.
+        # One that has started is history, and one with a recording is
+        # the recording's context: both stay. A feed that comes back
+        # empty while it had events is more likely broken than cleared,
+        # so nothing goes then.
+        if feed.entries or not existing:
+            now = storage.now_iso()
+            for key, ev in existing.items():
+                if key in seen or ev.starts_at < now or _has_recording(store, ev):
+                    continue
                 store.delete_event(ev.id)
                 result.removed += 1
         store.update_subscription(
@@ -489,7 +548,7 @@ class SubscriptionsService:
         courses = store.list_courses()[0]
         subscribed = {ev.source_ref for s in self.list() for ev in store.events_from_feed(s.id)}
         existing = {ev.source_ref: ev for ev in store.events_from_feed(None, source=SOURCE_IMPORT)}
-        with self._lock:
+        with self._lock, store.batch():
             for fe in feed.events:
                 if fe.key in subscribed:
                     result.skipped += 1
@@ -511,6 +570,7 @@ class SubscriptionsService:
                     location=fe.location,
                     source=SOURCE_IMPORT,
                     source_ref=fe.key,
+                    all_day=fe.all_day,
                     course_id=match_course(fe.title, courses),
                 )
                 result.added += 1
@@ -552,15 +612,21 @@ def start_scheduler(app) -> threading.Thread:
     """Sync due subscriptions every few minutes, in the background.
     ``app.config["AFTERWORD_SUBSCRIPTION_SYNC"] = False`` turns it off (tests)."""
 
+    from web.pipeline import stop_event
+
+    stop = stop_event(app)
+
     def run() -> None:
-        time.sleep(20)
+        if stop.wait(20):
+            return
         while True:
             if app.config.get("AFTERWORD_SUBSCRIPTION_SYNC", True):
                 try:
                     app.config["AFTERWORD_SUBSCRIPTIONS_SERVICE"].sync_due()
                 except Exception:  # pragma: no cover
                     log.exception("calendar sync failed")
-            time.sleep(300)
+            if stop.wait(300):
+                return
 
     t = threading.Thread(target=run, name="afterword-calendar-sync", daemon=True)
     t.start()

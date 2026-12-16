@@ -280,21 +280,6 @@ class ServiceStubTests(unittest.TestCase):
             "EventsService.__init__ should take (self, store)",
         )
 
-    def test_classification_service_is_real(self) -> None:
-        """The constructor takes a Storage instance; manual override
-        works against the real DB. Full coverage lives in
-        ``tests/test_classification.py``."""
-        import inspect
-
-        from services.classification import ClassificationService
-
-        sig = inspect.signature(ClassificationService.__init__)
-        self.assertGreaterEqual(
-            len(sig.parameters),
-            2,
-            "ClassificationService.__init__ should take (self, store)",
-        )
-
     def test_events_kinds_constant(self) -> None:
         from services.events import KINDS
 
@@ -305,3 +290,30 @@ class ServiceStubTests(unittest.TestCase):
 
         self.assertEqual(PRIORITIES, frozenset({"low", "medium", "high", "urgent"}))
         self.assertEqual(STATUSES, frozenset({"open", "done", "cancelled"}))
+
+
+class MigrationTests(LRTestCase):
+    def test_migrations_run_once_and_keep_a_copy_first(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        self.assertEqual(store.schema_version, 1)
+        self.assertTrue((self._cfg.db_path.parent / "metadata.db.before-v1").exists())
+        store.initialise()  # a restart changes nothing
+        self.assertEqual(store.schema_version, 1)
+
+    def test_deleting_a_course_clears_it_everywhere(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        course = self.app.config["AFTERWORD_COURSES_SERVICE"].create(name="Optics")
+        task = self.app.config["AFTERWORD_TASKS_SERVICE"].create(
+            title="Lab", kind="task", course_id=course.id
+        )
+        store.delete_course(course.id)
+        self.assertIsNone(store.get_task(task.id).course_id)
+
+    def test_migration_1_clears_dangling_course_ids(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        task = self.app.config["AFTERWORD_TASKS_SERVICE"].create(title="Old", kind="task")
+        with store._tx() as conn:
+            conn.execute("UPDATE tasks SET course_id = 'gone' WHERE id = ?", (task.id,))
+            conn.execute("PRAGMA user_version = 0")
+        store.initialise()
+        self.assertIsNone(store.get_task(task.id).course_id)

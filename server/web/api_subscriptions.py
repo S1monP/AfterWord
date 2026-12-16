@@ -8,11 +8,11 @@ from __future__ import annotations
 
 from typing import Any
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify
 
 import storage
 from services.calendar_feeds import FeedError, display_url
-from web.common import current_app_courses_service, current_app_subscriptions_service
+from web.common import current_app_courses_service, current_app_subscriptions_service, json_object
 
 bp = Blueprint("subscriptions_api", __name__)
 
@@ -47,7 +47,9 @@ def api_list_subscriptions() -> Any:
 def api_add_subscription() -> Any:
     """Body ``{url, name?, kind, course_id?}``. The link is fetched
     first; a link that doesn't return a calendar is not saved."""
-    body = request.get_json(silent=True) or {}
+    body = json_object()
+    if not isinstance(body.get("course_id") or "", str):
+        return jsonify({"error": "invalid_payload", "detail": "course_id must be a string"}), 400
     try:
         sub, result = current_app_subscriptions_service().add(
             str(body.get("url") or ""),
@@ -67,7 +69,7 @@ def api_update_subscription(sub_id: str) -> Any:
     """Body: any of ``{name, kind, course_id}`` (``course_id: null`` =
     match each event to a course by name). A new kind or course applies
     to all its events."""
-    body = request.get_json(silent=True) or {}
+    body = json_object()
     kwargs: dict[str, Any] = {k: body[k] for k in ("name", "kind") if k in body}
     if "course_id" in body:
         kwargs["course_id"] = body["course_id"] or None

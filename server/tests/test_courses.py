@@ -220,38 +220,6 @@ class CourseSessionRelationTests(LRTestCase):
         with self.assertRaises(ValueError):
             self._store().set_session_course(sid, "nope")
 
-    def test_list_sessions_by_course_returns_only_matching(self):
-        c = self._svc().create(name="X")
-        a = _seed_session(self, course_id=c.id)
-        b = _seed_session(self, course_id=None)
-        rows = self._store().list_sessions_by_course(c.id)
-        ids = {r.id for r in rows}
-        self.assertIn(a, ids)
-        self.assertNotIn(b, ids)
-
-    def test_list_sessions_by_course_with_none_returns_uncategorised(self):
-        a = _seed_session(self, course_id=None)
-        b = _seed_session(self, course_id=None)
-        # This third one is status='receiving' so it must NOT match
-        # the default filter. Use it to verify the filter excludes
-        # non-ready sessions.
-        c = _seed_session(self, status="receiving", course_id=None)
-        rows = self._store().list_sessions_by_course(None)
-        ids = {r.id for r in rows}
-        self.assertIn(a, ids)
-        self.assertIn(b, ids)
-        self.assertNotIn(c, ids)
-
-    def test_count_sessions_by_course(self):
-        c = self._svc().create(name="X")
-        _seed_session(self, course_id=c.id)
-        _seed_session(self, course_id=c.id)
-        _seed_session(self, course_id=None)
-        self.assertEqual(
-            self._store().count_sessions_by_course(c.id),
-            2,
-        )
-
 
 class GetArtifactTests(LRTestCase):
     def test_get_artifact_returns_none_when_empty(self):
@@ -476,10 +444,13 @@ class MeetingsUiTests(LRTestCase):
         self.assertIn("No meetings yet", body)
         self.assertIn("Nothing to show yet", body)
 
-    def test_unknown_meeting_opens_the_newest(self):
+    def test_unknown_meeting_says_it_is_not_here(self):
         sid = _seed_session(self, status="done", kind="meeting")
         body = self.client.get("/meetings?session=nope").get_data(as_text=True)
-        self.assertIn(f'data-reader="{sid}"', body)
+        self.assertNotIn(f'data-reader="{sid}"', body)
+        self.assertIn("That meeting is not here", body)
+        # Without a session, the newest opens as before.
+        self.assertIn(f'data-reader="{sid}"', self.client.get("/meetings").get_data(as_text=True))
 
 
 class CoursesSettingsUiTests(LRTestCase):
@@ -523,6 +494,10 @@ if __name__ == "__main__":
 
 
 class OtherUiTests(LRTestCase):
+    def setUp(self):
+        super().setUp()
+        self.use_stub_ai()
+
     def _finished(self, kind, status="done", detail=None):
         sid = _seed_session(self, status=status, kind=kind)
         store = self.app.config["AFTERWORD_STORAGE"]
@@ -787,3 +762,38 @@ class DeleteExportTests(LRTestCase):
         finally:
             _PIPELINES_IN_FLIGHT.discard(sid)
         self.assertIsNotNone(self.app.config["AFTERWORD_STORAGE"].get_session(sid))
+
+
+class ExportTimesTests(LRTestCase):
+    def test_export_shows_local_dates_like_the_pages(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        sid = _seed_session(self, status="done", kind="lecture")
+        tasks = self.app.config["AFTERWORD_TASKS_SERVICE"]
+        # Due Monday 20 July (local, summer time) = 23:00 UTC the day before.
+        tasks.create(
+            title="Essay",
+            kind="deadline",
+            due_at="2026-07-20",
+            source="extracted",
+            source_ref=sid,
+        )
+        self.app.config["AFTERWORD_EVENTS_SERVICE"].create(
+            title="Office hours",
+            kind="meeting",
+            starts_at="2026-07-21T14:00",
+            source="extracted",
+            source_ref=sid,
+        )
+        md = self.client.get(f"/sessions/{sid}/export.md").get_data(as_text=True)
+        self.assertIn("- Deadline: Essay (due 2026-07-20)", md)
+        self.assertIn("- Calendar: Office hours (2026-07-21 14:00)", md)
+        self.assertNotIn("UTC", md)
+        self.assertIsNotNone(store.get_session(sid))
+
+
+class MissingRecordingTests(LRTestCase):
+    def test_an_unknown_session_link_says_so_instead_of_opening_another(self):
+        sid = _seed_session(self, status="done", kind="lecture")
+        body = self.client.get("/lectures?session=ab12_nosuchthing").get_data(as_text=True)
+        self.assertIn("That lecture is not here", body)
+        self.assertNotIn(f'data-reader="{sid}"', body)

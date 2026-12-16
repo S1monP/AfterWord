@@ -20,14 +20,16 @@ from typing import Any
 from flask import Flask, jsonify
 
 import auth
+import backup
 import config as config_mod
 import logsetup
+import security
 import services
-import services.classification
 import services.courses
 import services.events
 import services.llm
 import services.notes
+import services.processing
 import services.tasks
 import storage
 import web
@@ -39,7 +41,9 @@ from web.pipeline import (  # noqa: F401
     _PIPELINE_LOCK,
     _PIPELINES_IN_FLIGHT,
     _enqueue_pipeline,
+    _start_duration_backfill,
     _start_pipeline_worker,
+    _start_retry_ticker,
     sweep_stranded_sessions,
 )
 
@@ -77,9 +81,6 @@ def create_app(config: config_mod.Config | None = None) -> Flask:
     app.config["AFTERWORD_SUBSCRIPTIONS_SERVICE"] = calendar_feeds.SubscriptionsService(
         app.config["AFTERWORD_STORAGE"]
     )
-    app.config["AFTERWORD_CLASSIFICATION_SERVICE"] = services.classification.ClassificationService(
-        app.config["AFTERWORD_STORAGE"]
-    )
     app.config["AFTERWORD_COURSES_SERVICE"] = services.courses.CoursesService(
         app.config["AFTERWORD_STORAGE"]
     )
@@ -106,6 +107,7 @@ def create_app(config: config_mod.Config | None = None) -> Flask:
         )
     if _x.name == "noop":
         log.warning("AFTERWORD_TEXT_API_KEY is not set; recordings will not be summarised")
+    security.init_app(app)
     auth.init_app(app)
     # Refuse oversized bodies before reading them (the upload handlers
     # used to buffer the whole body, then check). The margin covers
@@ -145,8 +147,16 @@ def create_app(config: config_mod.Config | None = None) -> Flask:
         not in ("0", "false", "no", "off"),
     )
     _start_pipeline_worker(app)
+    _start_retry_ticker(app)
+    _start_duration_backfill(app)
+    backup.start(app)
     calendar_feeds.start_scheduler(app)
     try:
+        # Recordings once "processed" without a key wait again, so the
+        # sweep below picks them up when the key is set.
+        reset = services.processing.reset_placeholder_sessions(app.config["AFTERWORD_STORAGE"])
+        if reset:
+            log.info("%d recording(s) processed without an API key are waiting again", len(reset))
         sweep_stranded_sessions(app)
     except Exception:  # pragma: no cover
         log.exception("boot sweep failed")
@@ -179,7 +189,7 @@ def create_app(config: config_mod.Config | None = None) -> Flask:
 def main() -> None:
     cfg = config_mod.load()
     logsetup.setup()
-    problem = config_mod.exposure_problem(cfg)
+    problem = config_mod.startup_problem(cfg)
     if problem:
         log.error("not starting: %s", problem)
         raise SystemExit(2)

@@ -3,6 +3,7 @@
 {% set heading = "New event" if mode == "new" else "Edit event" %}
 {% block title %}{{ heading }} · AfterWord{% endblock %}
 {% block extrahead %}<link rel="stylesheet" href="{{ asset('css/calendar.css') }}">{% endblock %}
+{% block extrascripts %}<script defer src="{{ asset('js/event_form.js') }}"></script>{% endblock %}
 
 {% block pbar %}
   <header class="pbar">
@@ -65,7 +66,11 @@
             <span>Until</span>
             <input class="field" type="date" name="repeat_until">
           </label>
-          <p class="eform__hint" data-repeat-until hidden>One event a week on this weekday, up to that date. Each one can be edited or deleted on its own.</p>
+          <p class="eform__hint" data-repeat-until hidden>One event a week on this weekday, up to that date. Each one can be edited or deleted on its own, or with the later ones.</p>
+        </div>
+      {% elif series_later %}
+        <div class="eform__repeat">
+          <label class="eform__check"><input type="checkbox" name="apply_series" value="1"> Also change the {{ series_later }} later event{{ "s" if series_later != 1 }} of this weekly series</label>
         </div>
       {% endif %}
 
@@ -99,6 +104,14 @@
               data-text="{{ 'It stays deleted when the calendar updates. A recording made in it stays.' if feed else 'A recording made in it stays.' }}">
           <button class="btn btn--ghost eform__delete" type="submit">{{ icon("trash", 15) }}Delete</button>
         </form>
+        {% if series_later %}
+          <form method="post" action="{{ url_for('pages.delete_event_action', event_id=event.id) }}" data-delete-event data-name="{{ event.title }}"
+                data-title="Delete this and the later ones?"
+                data-text="This event and the {{ series_later }} later one{{ 's' if series_later != 1 }} of its weekly series are deleted. Recordings made in them stay.">
+            <input type="hidden" name="series" value="1">
+            <button class="btn btn--ghost eform__delete" type="submit">{{ icon("trash", 15) }}Delete this and later</button>
+          </form>
+        {% endif %}
       {% endif %}
       <span class="calbar__sp"></span>
       <a class="btn" href="{{ back_url }}">Cancel</a>
@@ -107,28 +120,4 @@
   </div>
 </div>
 
-<script>
-document.addEventListener("DOMContentLoaded", function () {
-  /* "Repeats weekly" shows the Until date. */
-  var toggle = document.querySelector("[data-repeat-toggle]");
-  if (toggle) {
-    var parts = document.querySelectorAll("[data-repeat-until]");
-    var until = document.querySelector("[name=repeat_until]");
-    toggle.addEventListener("change", function () {
-      parts.forEach(function (p) { p.hidden = !toggle.checked; });
-      until.required = toggle.checked;
-      if (!toggle.checked) until.value = "";
-    });
-  }
-  /* Delete asks first. */
-  var del = document.querySelector("[data-delete-event]");
-  if (del) del.addEventListener("submit", function (e) {
-    if (del.dataset.ok) return;
-    e.preventDefault();
-    AW.confirm({ title: "Delete this event?", name: del.dataset.name, text: del.dataset.text }).then(function (yes) {
-      if (yes) { del.dataset.ok = "1"; del.submit(); }
-    });
-  });
-});
-</script>
 {% endblock %}

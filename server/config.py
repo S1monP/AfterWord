@@ -135,6 +135,14 @@ class Config:
     secret_key: str = ""  # session cookie key; empty = generated + kept
     cookie_secure: bool = False  # True behind HTTPS (Caddy)
     allow_open: bool = False  # serve beyond this PC without a password
+    # Daily backups (backup.py): where, and how many database copies to
+    # keep (0 = off). None = <data_dir>/backups.
+    backup_dir_setting: Path | None = None
+    backup_keep: int = 7
+    # Names the server answers to besides IP addresses and localhost
+    # (security.py); empty = this PC's name and the mDNS name too.
+    allowed_hosts: tuple[str, ...] = ()
+    mdns_name: str = ""  # http://<name>.local on the home network (mdns.py)
 
     # Convenience paths derived from data_dir.
     @property
@@ -144,6 +152,10 @@ class Config:
     @property
     def sessions_dir(self) -> Path:
         return self.data_dir / "sessions"
+
+    @property
+    def backup_dir(self) -> Path:
+        return self.backup_dir_setting or self.data_dir / "backups"
 
     @property
     def inbox_dir(self) -> Path:
@@ -178,6 +190,18 @@ def load() -> Config:
         secret_key=_env("AFTERWORD_SECRET"),
         cookie_secure=_flag("AFTERWORD_COOKIE_SECURE"),
         allow_open=_flag("AFTERWORD_ALLOW_OPEN"),
+        backup_dir_setting=(
+            _resolve_dir(_env("AFTERWORD_BACKUP_DIR"), here)
+            if _env("AFTERWORD_BACKUP_DIR")
+            else None
+        ),
+        backup_keep=max(0, _env_int("AFTERWORD_BACKUP_KEEP", 7)),
+        allowed_hosts=tuple(
+            h.strip().lower()
+            for h in _env("AFTERWORD_ALLOWED_HOSTS").replace(",", " ").split()
+            if h.strip()
+        ),
+        mdns_name=_env("AFTERWORD_MDNS_NAME").strip(),
     )
 
 
@@ -196,19 +220,58 @@ def is_loopback(host: str) -> bool:
         return False
 
 
+def startup_problem(cfg: Config) -> str:
+    """Why the server must not start, or "": exposure (see
+    :func:`exposure_problem`), then settings that would otherwise fail
+    on every page or upload rather than at start."""
+    problem = exposure_problem(cfg)
+    if problem:
+        return problem
+    zone = os.environ.get("AFTERWORD_TIMEZONE", "").strip()
+    if zone:
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            ZoneInfo(zone)
+        except (ZoneInfoNotFoundError, ValueError):
+            return (
+                f"AFTERWORD_TIMEZONE={zone!r} is not a time zone; use a name like "
+                "Europe/London or America/New_York."
+            )
+    for name in ("AFTERWORD_PORT", "AFTERWORD_MAX_UPLOAD_BYTES", "AFTERWORD_BACKUP_KEEP"):
+        raw = os.environ.get(name, "").strip()
+        if raw and not raw.lstrip("-").isdigit():
+            return f"{name}={raw!r} is not a whole number."
+    return ""
+
+
 def exposure_problem(cfg: Config) -> str:
     """Why the server must not start with ``cfg``, or "" when it may.
 
-    Listening beyond this machine (e.g. ``0.0.0.0``) without a web
-    password would leave every recording open to the network, so it
-    needs ``AFTERWORD_WEB_PASSWORD``, or ``AFTERWORD_ALLOW_OPEN=1`` as a
-    deliberate choice on a trusted network.
+    Listening beyond this machine (e.g. ``0.0.0.0``) needs both
+    ``AFTERWORD_WEB_PASSWORD`` (the pages and API) and
+    ``AFTERWORD_DEVICE_TOKEN`` (the upload endpoints: without it anyone
+    on the network can send recordings or fill the disk), or
+    ``AFTERWORD_ALLOW_OPEN=1`` as a deliberate choice on a trusted
+    network.
     """
-    if is_loopback(cfg.host) or cfg.web_password or cfg.allow_open:
+    if is_loopback(cfg.host) or cfg.allow_open:
+        return ""
+    missing = [
+        name
+        for name, value in (
+            ("AFTERWORD_WEB_PASSWORD", cfg.web_password),
+            ("AFTERWORD_DEVICE_TOKEN", cfg.device_token),
+        )
+        if not value
+    ]
+    if not missing:
         return ""
     return (
         f"AFTERWORD_HOST={cfg.host} makes the server reachable from other "
-        "devices, but AFTERWORD_WEB_PASSWORD is not set. Set a password, "
-        "use AFTERWORD_HOST=127.0.0.1, or set AFTERWORD_ALLOW_OPEN=1 to "
-        "run without a password on a network you trust."
+        f"devices, but {' and '.join(missing)} {'is' if len(missing) == 1 else 'are'} "
+        "not set. Set "
+        + ("it" if len(missing) == 1 else "them")
+        + ", use AFTERWORD_HOST=127.0.0.1, or set AFTERWORD_ALLOW_OPEN=1 to "
+        "run open on a network you trust."
     )

@@ -183,26 +183,33 @@
     if (body && AW.isPhone() && !e.target.closest("a")) openActions(body.closest("[data-task]"), body);
   });
 
-  /* --- Delete, with Undo (puts it back as it was) --------------------------- */
-  function remove(row) {
-    var id = row.dataset.id;
-    AW.api("GET", "/api/v1/tasks/" + id).then(function (data) {
-      var t = data.task;
-      return AW.api("DELETE", "/api/v1/tasks/" + id).then(function () {
-        row.hidden = true;
-        AW.toast("Deleted", {
-          undo: function () {
-            var copy = {};
-            ["title", "kind", "body_md", "description", "priority", "due_at", "source", "source_ref",
-             "source_offset_ms", "course_id", "pinned"].forEach(function (k) { if (t[k] !== undefined) copy[k] = t[k]; });
-            AW.api("POST", "/api/v1/tasks", copy).then(function (made) {
-              return t.status !== "open" ? AW.api("POST", "/api/v1/tasks/" + made.task.id + "/status", { status: t.status }) : null;
-            }).then(function () { reload(); }).catch(function () { AW.toast("Could not undo that"); });
-          },
-        });
-      });
-    }).catch(function () { AW.toast("Could not delete that"); });
+  /* --- Delete, with Undo ---------------------------------------------------- */
+  // The row hides at once; the delete is sent when the Undo has passed
+  // (or the page is left), so Undo keeps the very same item: its links,
+  // its dates, its place in the list.
+  var pending = null;
+  function sendDelete() {
+    if (!pending) return;
+    var p = pending;
+    pending = null;
+    clearTimeout(p.timer);
+    fetch("/api/v1/tasks/" + p.id, { method: "DELETE", keepalive: true }).then(function (r) {
+      if (!r.ok && r.status !== 404) throw new Error("HTTP " + r.status);
+    }).catch(function () { p.row.hidden = false; AW.toast("Could not delete that"); });
   }
+  function remove(row) {
+    sendDelete();  // one at a time: a second delete sends the first
+    row.hidden = true;
+    var p = pending = { id: row.dataset.id, row: row };
+    p.timer = setTimeout(sendDelete, 5000);
+    AW.toast("Deleted", {
+      undo: function () {
+        if (pending === p) { clearTimeout(p.timer); pending = null; }
+        row.hidden = false;
+      },
+    });
+  }
+  window.addEventListener("pagehide", sendDelete);
 
   /* --- The Edit dialog ------------------------------------------------------ */
   function edit(row, opts) {
@@ -217,7 +224,7 @@
       '<form class="dialog" role="dialog" aria-modal="true" aria-labelledby="tedit-t">' +
       '<h2 id="tedit-t">' + (opts.kind === "deadline" ? "Make it a deadline" : isTask ? "Edit to-do" : "Edit deadline") + "</h2>" +
       '<div class="tedit">' +
-      '<label class="form-row"><span>Title</span><input class="field" name="title" maxlength="500" required></label>' +
+      '<label class="form-row"><span>Title</span><input class="field" name="title" maxlength="200" required></label>' +
       '<div class="tedit__two">' +
       '<label class="form-row"><span>' + (isTask ? "Date" : "Due date") + '</span><input class="field" type="date" name="due"' + (isTask ? "" : " required") + "></label>" +
       '<label class="form-row"><span>Time</span><input class="field" type="time" name="time"></label></div>' +

@@ -20,7 +20,6 @@ import re
 import shutil
 import struct
 import subprocess
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -170,6 +169,12 @@ def is_canonical_aac(fmt: AudioFormat) -> bool:
     return fmt.kind == "aac"
 
 
+#: Put before every input: ffmpeg and ffprobe may read local files
+#: only, so an uploaded file (a playlist, say) cannot make them fetch
+#: URLs or open other protocols.
+SAFE_INPUT = ("-protocol_whitelist", "file")
+
+
 def _ffprobe_path(ffmpeg_path: str) -> str:
     """Derive the ffprobe binary path from the ffmpeg path.
 
@@ -206,6 +211,7 @@ def probe_duration(
         return None
     cmd = [
         probe,
+        *SAFE_INPUT,
         "-v",
         "error",
         "-show_entries",
@@ -230,6 +236,39 @@ def probe_duration(
         return float(proc.stdout.strip())
     except ValueError:
         return None
+
+
+def probe_creation_time(
+    path: Path,
+    *,
+    ffmpeg_path: str = "ffmpeg",
+    timeout_sec: int = 30,
+) -> str | None:
+    """The ``creation_time`` tag a recorder or phone wrote into the
+    file (ISO-8601, as written), or ``None``."""
+    if not path.exists() or not ffprobe_available(ffmpeg_path):
+        return None
+    cmd = [
+        _ffprobe_path(ffmpeg_path),
+        *SAFE_INPUT,
+        "-v",
+        "error",
+        "-show_entries",
+        "format_tags=creation_time:stream_tags=creation_time",
+        "-of",
+        "default=noprint_wrappers=1:nokey=1",
+        str(path),
+    ]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    for line in proc.stdout.splitlines():
+        if line.strip():
+            return line.strip()
+    return None
 
 
 def decode_duration(
@@ -260,6 +299,7 @@ def decode_duration(
         "error",
         "-progress",
         "pipe:1",
+        *SAFE_INPUT,
         "-i",
         str(path),
         "-map",
@@ -331,6 +371,7 @@ def _encode(
         "-hide_banner",
         "-loglevel",
         "error",
+        *SAFE_INPUT,
         "-i",
         str(src),
         *codec_args,
@@ -447,28 +488,3 @@ def transcode_for_stt(
         ffmpeg_path=ffmpeg_path,
         timeout_sec=timeout_sec,
     )
-
-
-def ingest_audio_file(
-    src: Path,
-    *,
-    ffmpeg_path: str = "ffmpeg",
-    work_dir: Path | None = None,
-) -> tuple[Path, AudioFormat]:
-    """Ensure ``src`` is canonical AAC; transcode if not.
-
-    Returns ``(aac_path, sniffed_format)`` where ``aac_path`` is the
-    final canonical AAC file. If transcoding was needed, the returned
-    path is a new file in ``work_dir`` (or a temp dir); if not, it's
-    ``src`` itself. Caller cleans up the returned path if it's not
-    ``src``.
-    """
-    fmt = sniff_format(src)
-    if is_canonical_aac(fmt):
-        return src, fmt
-
-    work = Path(work_dir) if work_dir else Path(tempfile.mkdtemp(prefix="afterword-tx-"))
-    work.mkdir(parents=True, exist_ok=True)
-    dst = work / f"{src.stem}.aac"
-    transcode_to_aac(src, dst, ffmpeg_path=ffmpeg_path)
-    return dst, fmt

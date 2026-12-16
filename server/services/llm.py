@@ -4,7 +4,7 @@ OpenRouter.
 The pipeline in :mod:`services.processing` calls these providers per
 session:
 
-1. A **transcription provider** — turns a WAV file into text.
+1. A **transcription provider** — turns the recording's audio into text.
    The concrete implementation is :class:`TranscriptionProvider`
    which uses the OpenRouter OpenAI-compatible transcription
    endpoint (``POST /api/v1/audio/transcriptions``). When the
@@ -32,11 +32,14 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
+
+from services.transcode import SAFE_INPUT
 
 log = logging.getLogger(__name__)
 
@@ -101,6 +104,52 @@ def _urllib_transport(
         return (exc.code, body)
 
 
+# --- Retries ----------------------------------------------------------------
+
+#: Waits (seconds) between attempts of a request that failed for a
+#: reason that passes: a rate limit, an overloaded upstream, the
+#: network. Three retries over about 40 s.
+RETRY_DELAYS: tuple[float, ...] = (2.0, 8.0, 30.0)
+#: Statuses worth another try of the same request.
+RETRY_STATUSES = frozenset({408, 429, 500, 502, 503, 504})
+#: Replaced in tests so retries don't wait.
+_sleep = time.sleep
+
+
+def _post_with_retries(
+    http: HttpTransport,
+    url: str,
+    *,
+    data: bytes,
+    headers: dict[str, str],
+    timeout: float,
+    what: str,
+    statuses: frozenset[int] = RETRY_STATUSES,
+    retry_timeouts: bool = True,
+) -> HttpResponse:
+    """POST through ``http``, trying again after ``RETRY_DELAYS`` when
+    the answer is one of ``statuses`` or the network failed (a read
+    timeout too, unless ``retry_timeouts`` is off). Returns the last
+    ``(status, body)``; re-raises the last network error."""
+    delays = (*RETRY_DELAYS, None)
+    for delay in delays:
+        try:
+            status, raw = http(url, data=data, headers=headers, timeout=timeout)
+        except (urllib.error.URLError, OSError) as exc:
+            timed_out = isinstance(exc, TimeoutError) or isinstance(
+                getattr(exc, "reason", None), TimeoutError
+            )
+            if delay is None or (timed_out and not retry_timeouts):
+                raise
+            log.warning("%s: %s; trying again in %g s", what, exc, delay)
+        else:
+            if status not in statuses or delay is None:
+                return status, raw
+            log.warning("%s: HTTP %s; trying again in %g s", what, status, delay)
+        _sleep(delay)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
 # --- Errors -----------------------------------------------------------------
 
 
@@ -125,12 +174,6 @@ class LLMConfigError(LLMError):
 
 
 @dataclass
-class Deadline:
-    text: str
-    due: str | None = None  # ISO-8601 date if the model could extract one
-
-
-@dataclass
 class Summary:
     text: str
     key_points: list[str] = field(default_factory=list)
@@ -139,8 +182,6 @@ class Summary:
     sections: list[dict] = field(default_factory=list)
     #: A short name for the recording ("Entropy and the second law").
     title: str = ""
-    deadlines: list[Deadline] = field(default_factory=list)
-    topics: list[str] = field(default_factory=list)
 
 
 # --- Abstract base ---------------------------------------------------------
@@ -180,25 +221,24 @@ class LLMProvider:
         return ""
 
 
+LLMProvider.configured = True  # a real provider, with a key
+
+
 class _NoOpProvider(LLMProvider):
-    """Returned when no API keys are configured.
+    """Returned when no API key is configured.
 
-    Returns **stub data** rather than raising so the pipeline
-    can complete end-to-end without an LLM. The session ends
-    at ``status='done'`` with an empty transcript and a
-    low-confidence ``other`` kind; the user can later re-run
-    the pipeline after setting keys via the ``/transcribe``
-    endpoint. This is intentionally different from a real
-    LLM failure: a missing key is a configuration issue, not
-    a runtime error, so it shouldn't mark the session
-    ``failed``.
-
-    The base ``LLMProvider`` surface (summarize, extract) still
-    raises :class:`LLMConfigError` because those endpoints
-    don't have a sensible "no-op" shape.
+    ``configured`` is False, so the pipeline does not call it: a
+    recording waits (``ready``, :data:`storage.WAITING_FOR_KEY`) with
+    no placeholder transcript and no kind, and is processed once the
+    key is set. A missing key is a configuration issue, not a runtime
+    error, so it never marks a recording ``failed``. The stub answers
+    below remain for direct callers.
     """
 
     name = "noop"
+    #: No key: the pipeline leaves recordings waiting instead of
+    #: storing this provider's placeholders (services.processing).
+    configured = False
 
     def transcribe(self, audio_path: Path) -> str:
         # Return a short placeholder so the pipeline's
@@ -290,46 +330,16 @@ DEFAULT_TRANSCRIBE_PROVIDER_OPTIONS: dict = {
 #: (the piece is then halved). A 25-minute MP3 piece is ~8 MB.
 MAX_TRANSCRIBE_BODY_BYTES = 24 * 1024 * 1024
 
+#: Longest an ffmpeg step here may run (a stream copy of hours of
+#: audio takes seconds), so a stuck ffmpeg cannot stall the only
+#: pipeline worker; and the "does ffmpeg run" check.
+FFMPEG_TIMEOUT_S = 600
+FFMPEG_PROBE_TIMEOUT_S = 10
+
 #: Valid recording kinds the classifier can return.
-#: Mirrors ``storage.RECORDING_KINDS`` and
-#: ``services.classification.VALID_KINDS``; kept here to avoid an
-#: import cycle.
+#: Mirrors ``storage.RECORDING_KINDS``; kept here to avoid an import
+#: cycle.
 VALID_KINDS: frozenset[str] = frozenset({"lecture", "voice_memo", "meeting", "command", "other"})
-
-
-def _build_multipart_body(
-    file_field: str,
-    filename: str,
-    content: bytes,
-    content_type: str,
-    fields: dict[str, str],
-    boundary: str,
-) -> bytes:
-    """Build a multipart/form-data body for an HTTP POST.
-
-    Stdlib-only; avoids a dependency on ``requests``. The caller
-    picks a stable ``boundary`` so the body is reproducible in
-    tests.
-    """
-    lines: list[bytes] = []
-    for k, v in fields.items():
-        lines.append(f"--{boundary}".encode("ascii"))
-        lines.append(f'Content-Disposition: form-data; name="{k}"'.encode("ascii"))
-        lines.append(b"")
-        lines.append(v.encode("utf-8"))
-    # File part.
-    lines.append(f"--{boundary}".encode("ascii"))
-    lines.append(
-        f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"'.encode(
-            "ascii"
-        )
-    )
-    lines.append(f"Content-Type: {content_type}".encode("ascii"))
-    lines.append(b"")
-    lines.append(content)
-    lines.append(f"--{boundary}--".encode("ascii"))
-    lines.append(b"")
-    return b"\r\n".join(lines)
 
 
 def _read_env_int(name: str, default: int) -> int:
@@ -366,11 +376,12 @@ def _segments_to_transcript(
 ) -> str:
     """Render verbose_json ``segments`` into transcript text.
 
-    When ``annotate_speakers`` is true and at least one segment
-    carries speaker data (``speaker`` index or ``speaker_label``
-    string), lines are rendered as ``[MM:SS] Speaker N: text``.
-    Otherwise plain per-segment text is joined with newlines.
-    Returns ``""`` when no segment has usable text.
+    Every segment with a ``start`` time gets a ``[MM:SS]`` marker (it
+    drives click-to-seek, search moments and "said at" links). When
+    ``annotate_speakers`` is true and at least one segment carries
+    speaker data (``speaker`` index or ``speaker_label`` string), the
+    speaker follows: ``[MM:SS] Speaker N: text``. Returns ``""`` when
+    no segment has usable text.
     """
     has_speakers = any(
         isinstance(s, dict) and (s.get("speaker") is not None or s.get("speaker_label"))
@@ -384,18 +395,25 @@ def _segments_to_transcript(
         if not text:
             continue
         if annotate_speakers and has_speakers:
-            label = seg.get("speaker_label")
-            if not label and seg.get("speaker") is not None:
-                label = f"Speaker {int(seg['speaker']) + 1}"
-            label = str(label)
-            ts = _format_timestamp(seg.get("start"))
-            if ts:
-                lines.append(f"[{ts}] {label}: {text}")
-            else:
-                lines.append(f"{label}: {text}")
-        else:
-            lines.append(text)
+            text = f"{_speaker_label(seg)}: {text}"
+        ts = _format_timestamp(seg.get("start"))
+        lines.append(f"[{ts}] {text}" if ts else text)
     return "\n".join(lines).strip()
+
+
+def _speaker_label(seg: dict) -> str:
+    """ "Speaker 2" from a 0-based ``speaker`` index; a model's own
+    ``speaker_label`` (or a non-numeric speaker) is used as given."""
+    label = seg.get("speaker_label")
+    if label:
+        return str(label)
+    speaker = seg.get("speaker")
+    if speaker is None:
+        return "Speaker"
+    try:
+        return f"Speaker {int(speaker) + 1}"
+    except (TypeError, ValueError):
+        return str(speaker)
 
 
 _TRANSCRIPT_LINE = re.compile(
@@ -619,11 +637,17 @@ class TranscriptionProvider(LLMProvider):
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
-        status, raw = self._http(
+        # Rate limits and network errors are retried here; an upstream
+        # 5xx/timeout instead cuts the piece in half (_transcribe_piece).
+        status, raw = _post_with_retries(
+            self._http,
             OPENROUTER_TRANSCRIPTIONS_URL,
             data=body,
             headers=headers,
             timeout=120.0,
+            what="transcription",
+            statuses=frozenset({429}),
+            retry_timeouts=False,
         )
         if status < 200 or status >= 300:
             raise LLMHTTPError(
@@ -676,9 +700,10 @@ class TranscriptionProvider(LLMProvider):
                 result = subprocess.run(
                     [self._ffmpeg_path, "-version"],
                     capture_output=True,
+                    timeout=FFMPEG_PROBE_TIMEOUT_S,
                 )
                 self._ffmpeg_ok = result.returncode == 0
-            except OSError:
+            except (OSError, subprocess.SubprocessError):
                 self._ffmpeg_ok = False
         return self._ffmpeg_ok
 
@@ -729,6 +754,7 @@ class TranscriptionProvider(LLMProvider):
             "-hide_banner",
             "-loglevel",
             "error",
+            *SAFE_INPUT,
             "-i",
             str(audio_path),
             "-f",
@@ -744,8 +770,8 @@ class TranscriptionProvider(LLMProvider):
             str(Path(work_dir) / "piece_%04d.aac"),
         ]
         try:
-            result = subprocess.run(cmd, capture_output=True)
-        except OSError as exc:
+            result = subprocess.run(cmd, capture_output=True, timeout=FFMPEG_TIMEOUT_S)
+        except (OSError, subprocess.SubprocessError) as exc:
             raise LLMError(f"ffmpeg segmentation failed: {exc}") from exc
         if result.returncode != 0:
             stderr = (
@@ -810,6 +836,7 @@ class TranscriptionProvider(LLMProvider):
             "error",
             "-ss",
             f"{start:.3f}",
+            *SAFE_INPUT,
             "-i",
             str(src),
             "-t",
@@ -819,8 +846,8 @@ class TranscriptionProvider(LLMProvider):
             str(out),
         ]
         try:
-            result = subprocess.run(cmd, capture_output=True)
-        except OSError as exc:
+            result = subprocess.run(cmd, capture_output=True, timeout=FFMPEG_TIMEOUT_S)
+        except (OSError, subprocess.SubprocessError) as exc:
             raise LLMError(f"ffmpeg cut failed: {exc}") from exc
         if result.returncode != 0 or not out.exists():
             raise LLMError(f"ffmpeg cut failed: exit {result.returncode}")
@@ -864,9 +891,10 @@ class TranscriptionProvider(LLMProvider):
         if isinstance(exc, LLMError):
             # Our own oversized-body guard raises a plain LLMError.
             return True
-        # urllib.error.URLError, socket timeouts, and other
-        # network-level OSErrors.
-        return isinstance(exc, (urllib.error.URLError, OSError))
+        # A read timeout can be a piece too long for the upstream; a
+        # network that is down (already retried) is not helped by
+        # smaller pieces.
+        return isinstance(exc, TimeoutError)
 
     def _transcribe_piece(
         self,
@@ -986,7 +1014,7 @@ TEXT_BASE_URL_ENV = "AFTERWORD_TEXT_BASE_URL"
 _THINK_RE = re.compile(r"<think>.*?</think>", re.DOTALL)
 
 # System prompt: keeps the model on task. We give the model the
-# four valid kinds and ask for a JSON object back. The confidence
+# valid kinds and ask for a JSON object back. The confidence
 # is the model's own 0..1 estimate.
 _CLASSIFY_SYSTEM_PROMPT = (
     "You classify audio transcripts into one of five kinds. "
@@ -1031,6 +1059,13 @@ _CHUNK_SIZE = 12_000
 # that straddles a boundary. ~1k chars is enough for ~2 sentences
 # of overlap.
 _CHUNK_OVERLAP = 1_000
+#: Room for the lines a prompt puts around a chunk ("This is part 2 of
+#: 5 ...", the recording date), so the limit never cuts the chunk.
+_PROMPT_HEADROOM = 2_000
+#: A long recording's summary or extraction fails when more than this
+#: share of its parts could not be done (instead of quietly dropping
+#: them).
+_MAX_FAILED_PARTS = 1 / 3
 
 
 def _chunk_text(
@@ -1213,11 +1248,11 @@ def _summarise_one_chunk(
     total_sections: int,
     kind: str | None = None,
     language: str | None = None,
-) -> Summary:
-    """Run the per-chunk notes LLM call. Returns an empty
-    :class:`Summary` on a parse error so the map step degrades
-    gracefully (the synthesis step will just have one fewer input).
-    The part's heading is returned as the only entry of ``sections``.
+) -> Summary | None:
+    """Run the per-chunk notes LLM call. Returns ``None`` when the
+    call or its parsing failed, so the caller can count failed parts
+    (see :func:`_check_parts`). The part's heading is returned as the
+    only entry of ``sections``.
     """
     user_prompt = (
         f"This is part {section_index + 1} of {total_sections} of "
@@ -1228,13 +1263,14 @@ def _summarise_one_chunk(
             _section_notes_prompt(kind, language),
             user_prompt,
             timeout=_SUMMARY_TIMEOUT,
-            max_chars=_CHUNK_SIZE,
+            max_chars=_CHUNK_SIZE + _PROMPT_HEADROOM,
         )
         raw = message.encode("utf-8")
         heading = _load_json_object(raw, "summary").get("heading")
         out = _parse_summarise_response(raw)
-    except LLMError:
-        return Summary(text="", key_points=[])
+    except LLMError as exc:
+        log.warning("summary of part %d of %d failed: %s", section_index + 1, total_sections, exc)
+        return None
     out.sections = (
         [{"heading": heading.strip(), "text": out.text}]
         if isinstance(heading, str) and heading.strip() and out.text
@@ -1286,10 +1322,10 @@ def _extract_one_chunk(
     total_sections: int,
     language: str | None = None,
     recorded_at: str | None = None,
-) -> list[dict]:
-    """Run the per-chunk extract LLM call. Returns an empty list
-    on a parse error so the dedupe step is robust to a single
-    chunk failing.
+) -> list[dict] | None:
+    """Run the per-chunk extract LLM call. Returns ``None`` when the
+    call or its parsing failed, so the caller can count failed parts
+    (see :func:`_check_parts`).
     """
     user_prompt = (
         f"Recording kind: {kind}\n"
@@ -1303,11 +1339,25 @@ def _extract_one_chunk(
             _EXTRACT_SECTION_PROMPT + "\n\n" + _language_rule(language),
             user_prompt,
             timeout=_SUMMARY_TIMEOUT,
-            max_chars=_CHUNK_SIZE,
+            max_chars=_CHUNK_SIZE + _PROMPT_HEADROOM,
         )
         return _parse_extract_response(message.encode("utf-8"))
-    except LLMError:
-        return []
+    except LLMError as exc:
+        log.warning(
+            "extraction from part %d of %d failed: %s", section_index + 1, total_sections, exc
+        )
+        return None
+
+
+def _check_parts(results: list, what: str) -> list:
+    """The parts that worked. Raises :class:`LLMError` when more than
+    ``_MAX_FAILED_PARTS`` of them failed, so a long recording is not
+    marked done with most of its summary or items missing."""
+    ok = [r for r in results if r is not None]
+    failed = len(results) - len(ok)
+    if failed and failed > len(results) * _MAX_FAILED_PARTS:
+        raise LLMError(f"{what}: {failed} of {len(results)} parts failed")
+    return ok
 
 
 def _normalise_item_text(text: str) -> str:
@@ -1656,10 +1706,13 @@ def _parse_extract_response(raw: bytes) -> list[dict]:
         raise LLMError(f"extraction 'items' is not a list: {raw_items!r}")
     out: list[dict] = []
     for i, item in enumerate(raw_items):
+        # One malformed item is dropped, not the whole extraction.
         if not isinstance(item, dict):
-            raise LLMError(f"extraction item {i} is not a dict: {item!r}")
+            log.warning("extraction item %d is not an object; skipped: %r", i, item)
+            continue
         if "type" not in item or "text" not in item:
-            raise LLMError(f"extraction item {i} missing 'type' or 'text': {item!r}")
+            log.warning("extraction item %d has no type or text; skipped: %r", i, item)
+            continue
         # Coerce text to a string; keep other keys verbatim so callers
         # can extend the schema (e.g. add a 'due' field for deadlines).
         normalised = dict(item)
@@ -1672,7 +1725,7 @@ class TextProvider(LLMProvider):
     """Classification / summarisation / extraction via the
     OpenRouter chat completions API.
 
-    The configured text model is asked to pick one of the four
+    The configured text model is asked to pick one of the
     recording kinds from a transcript and return a JSON object
     with ``kind`` and ``confidence``. The response is parsed
     defensively — see :func:`_parse_classify_response`.
@@ -1756,11 +1809,13 @@ class TextProvider(LLMProvider):
             "Authorization": f"Bearer {self._api_key}",
             "Content-Type": "application/json",
         }
-        status, raw = self._http(
+        status, raw = _post_with_retries(
+            self._http,
             self._chat_url,
             data=body,
             headers=headers,
             timeout=timeout,
+            what="text model",
         )
         if status < 200 or status >= 300:
             raise LLMHTTPError(
@@ -1853,13 +1908,13 @@ class TextProvider(LLMProvider):
                 _summarise_prompt(kind, len(transcript), language),
                 f"Summarise this transcript:\n\n{transcript}",
                 timeout=_SUMMARY_TIMEOUT,
-                max_chars=_CHUNK_SIZE,
+                max_chars=_CHUNK_SIZE + _PROMPT_HEADROOM,
             )
             if not isinstance(message, str):
                 raise LLMError(f"Text model response message is not a string: {message!r}")
             return _parse_summarise_response(message.encode("utf-8"))
         # Long path: map-reduce.
-        partials = [
+        results = [
             _summarise_one_chunk(
                 self,
                 chunk,
@@ -1870,6 +1925,7 @@ class TextProvider(LLMProvider):
             )
             for i, chunk in enumerate(chunks)
         ]
+        partials = [p for p in _check_parts(results, "summary") if p.text or p.key_points]
         return _synthesise_summaries(
             self,
             partials,
@@ -1917,25 +1973,25 @@ class TextProvider(LLMProvider):
                     + f"\nTranscript:\n\n{transcript}"
                 ),
                 timeout=_SUMMARY_TIMEOUT,
-                max_chars=_CHUNK_SIZE,
+                max_chars=_CHUNK_SIZE + _PROMPT_HEADROOM,
             )
             if not isinstance(message, str):
                 raise LLMError(f"Text model response message is not a string: {message!r}")
             return _parse_extract_response(message.encode("utf-8"))
         # Long path: per-chunk extraction, then dedupe.
-        all_items: list[dict] = []
-        for i, chunk in enumerate(chunks):
-            all_items.extend(
-                _extract_one_chunk(
-                    self,
-                    chunk,
-                    kind=kind,
-                    section_index=i,
-                    total_sections=len(chunks),
-                    language=language,
-                    recorded_at=recorded_at,
-                )
+        results = [
+            _extract_one_chunk(
+                self,
+                chunk,
+                kind=kind,
+                section_index=i,
+                total_sections=len(chunks),
+                language=language,
+                recorded_at=recorded_at,
             )
+            for i, chunk in enumerate(chunks)
+        ]
+        all_items = [item for part in _check_parts(results, "extraction") for item in part]
         return _dedupe_items(all_items)
 
 
@@ -1981,13 +2037,3 @@ def default_providers(
             TextProvider(txt_key, http_transport=http_transport) if txt_key else _NoOpProvider()
         ),
     }
-
-
-# Backward-compatible aliases for the pre-rename class names.
-OpenRouterProvider = TranscriptionProvider
-MiniMaxProvider = TextProvider
-
-
-def get_provider(name: str = "transcript") -> LLMProvider:
-    """Convenience accessor. Defaults to the transcript provider."""
-    return default_providers().get(name) or _NoOpProvider()

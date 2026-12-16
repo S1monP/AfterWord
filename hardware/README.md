@@ -87,20 +87,29 @@ while it is still down, then let go.
 
 - **Wi-Fi setup:** hold the button while powering on (or boot with no
   saved networks). Join `AfterWord-Setup` with the password set as
-  `AP_PASSWORD` in `secrets.h`, and the setup page opens. The ESP32-S3
+  `AP_PASSWORD` in `secrets.h` (without one, each device makes up its own
+  on first use and prints it on the serial log when the portal opens),
+  and the setup page opens. The ESP32-S3
   only uses **2.4 GHz** networks (for an iPhone hotspot, turn on Maximise
   Compatibility).
-- **Offline:** recording never needs Wi-Fi. Without NTP time, sessions are
-  named `rec_nt<boot>_<n>`; their real start time is filled in once the
-  clock is set, and kept across reboots.
+- **Offline:** recording never needs Wi-Fi. Sessions are named by their
+  start, to the second (`rec_2026-10-30T131005`); without NTP time they are
+  `rec_nt<boot>_<n>`, and their real start time is filled in once the clock
+  is set, and kept across reboots. A long press during the boot wait (for
+  Wi-Fi and NTP) starts recording at once.
+- **Uploads** resume where they stopped: the server says which chunks it
+  has. If it already holds a different recording under the same name, the
+  folder is renamed with a number and uploaded as a new recording.
+- A recording does not start with less than 25 MB free on the card.
 
 ## Build and flash
 
 **Settings.** Copy `firmware/main/secrets.example.h` to `secrets.h` (it is
 gitignored) and set the server's address (`SERVER_URL`), the upload token
 (`DEVICE_TOKEN`, the same as `AFTERWORD_DEVICE_TOKEN` on the server) and the
-setup portal's password (`AP_PASSWORD`). Everything else is in
-[`config.h`](firmware/main/config.h).
+setup portal's password (`AP_PASSWORD`). With an `https://` server, also
+`#define ALLOW_PLAIN_HTTP 0`, so the device never uploads over plain HTTP.
+Everything else is in [`config.h`](firmware/main/config.h).
 
 **Toolchain:** ESP-IDF v6.1, installed with Espressif's EIM installer
 (`winget install Espressif.EIM-CLI`; it puts ESP-IDF in `C:\esp\v6.1\esp-idf`
@@ -126,13 +135,16 @@ applies when `sdkconfig` is created.
 
 Logs are printed at 115200 baud on both USB ports.
 
-**Host test** (no board needed): the chunk-repair code in `main/adts.c`
-builds on a PC with zig's C compiler:
+**Host tests** (no board needed): the chunk-repair code in `main/adts.c`
+and the session start-file and folder-name parsing in
+`main/session_info.c` build on a PC with zig's C compiler:
 
 ```powershell
 cd hardware\firmware\test
 uv run --no-project --with ziglang python -m ziglang cc -O2 -Wall -I ../main test_adts.c ../main/adts.c -o test_adts.exe
 .\test_adts.exe [some\chunk.aac ...]
+uv run --no-project --with ziglang python -m ziglang cc -O2 -Wall -Wextra -I ../main test_session_info.c ../main/session_info.c -o test_session_info.exe
+.\test_session_info.exe
 ```
 
 ## Test plan

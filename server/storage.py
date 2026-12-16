@@ -22,13 +22,13 @@ Concurrency model:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import shutil
 import sqlite3
-import struct
 import threading
 import time
 import uuid
@@ -64,6 +64,15 @@ STATUS_SUMMARISING = "summarising"
 STATUS_EXTRACTING = "extracting"
 STATUS_DONE = "done"
 STATUS_FAILED = "failed"
+
+#: ``status_detail`` of a ``ready`` recording that cannot be processed
+#: because an AI key is not set; it is processed once the key is there
+#: (the boot sweep requeues it).
+WAITING_FOR_KEY = "waiting for an API key"
+
+#: Who set a recording's kind: the AI classifier, a matched calendar
+#: event, or the user. NULL (older rows) means unknown.
+KIND_SOURCES = frozenset({"ai", "calendar", "user"})
 
 ALL_STATUSES: tuple[str, ...] = (
     STATUS_RECEIVING,
@@ -149,7 +158,7 @@ _SESSION_ID_PATTERN = re.compile(r"^[A-Za-z0-9_\-]{4,64}$")
 _CONTROL_CHARS_TITLE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 # The device's folder names (rec_2026-10-30T1310, rec_nt19_1) and the
 # upload page's default: placeholders, not names.
-_DEVICE_NAME = re.compile(r"^rec_(\d{4}-\d{2}-\d{2}T\d{4}|nt\d+)(_\d+)?$")
+_DEVICE_NAME = re.compile(r"^rec_(\d{4}-\d{2}-\d{2}T\d{4}(\d{2})?|nt\d+)(_\d+)*$")
 
 
 def title_is_placeholder(sess: Session) -> bool:
@@ -163,11 +172,30 @@ def title_is_placeholder(sess: Session) -> bool:
 
 
 _CHUNK_INDEX_MIN = 1
-WAV_HEADER_SIZE = 44
+#: Most chunks a session may announce. The device writes one every
+#: 5 minutes and stops at 4 hours (48); this leaves plenty of room.
+MAX_EXPECTED_CHUNKS = 500
+#: Largest chunk the device endpoint accepts (a 5-minute chunk is about
+#: 2.4 MB). Not a limit of write_chunk: a web upload is stored as one
+#: chunk of any length.
+MAX_CHUNK_BYTES = 16 * 1024 * 1024
 
 
 # Sentinel for "argument was not passed" in update methods where
 # ``None`` is a legitimate value (e.g. clearing a column).
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+class AlreadyStored(RuntimeError):
+    """A chunk for a session whose audio is already stitched, and not
+    the chunk it already has: a different recording reusing the id."""
+
+
 class _UnsetType:
     def __repr__(self) -> str:
         return "<UNSET>"
@@ -327,7 +355,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         id          TEXT PRIMARY KEY,
         title       TEXT NOT NULL,
         body_md     TEXT NOT NULL,
-        body_html   TEXT,
+        body_html   TEXT,  -- unused: notes are rendered in the browser
         source      TEXT NOT NULL DEFAULT 'manual',
         source_ref  TEXT,
         pinned      INTEGER NOT NULL DEFAULT 0,
@@ -432,115 +460,36 @@ SCHEMA_ALTERS: tuple[str, ...] = (
     # ``source_ref`` is then the feed's key for it).
     "ALTER TABLE events ADD COLUMN subscription_id TEXT",
     "CREATE INDEX IF NOT EXISTS idx_events_feed ON events(subscription_id, source_ref)",
+    # sessions: length of the stitched audio in seconds, measured once
+    # (by decoding) so pages and the pipeline don't probe the file.
+    "ALTER TABLE sessions ADD COLUMN duration_s REAL",
+    # sessions: who set the kind ('ai' | 'calendar' | 'user').
+    "ALTER TABLE sessions ADD COLUMN kind_source TEXT",
+    # sessions: automatic retries of a failed pipeline (how many were
+    # scheduled, and when the next one is due; NULL = none).
+    "ALTER TABLE sessions ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0",
+    "ALTER TABLE sessions ADD COLUMN retry_at TEXT",
+    # sessions: the calendar event this recording was matched to. An
+    # event can have several (two recordings in one lecture); its
+    # matched_session_id is the first, the one the calendar opens.
+    "ALTER TABLE sessions ADD COLUMN event_id TEXT REFERENCES events(id) ON DELETE SET NULL",
+    # sessions: audio frames the recorder lost while recording (its SD
+    # card fell behind); each is 1024 samples, about 46 ms.
+    "ALTER TABLE sessions ADD COLUMN dropped_frames INTEGER NOT NULL DEFAULT 0",
+    # sessions: size of full.aac, set when it is stitched, so listing
+    # recordings does not ask the file system for every one.
+    "ALTER TABLE sessions ADD COLUMN audio_bytes INTEGER",
+    # events: an all-day entry (a date, not a time). Stored as local
+    # noon to 23:59:59 of its days; never matched to recordings.
+    "ALTER TABLE events ADD COLUMN all_day INTEGER NOT NULL DEFAULT 0",
+    # events: the weekly series an event was made in ("Repeats weekly"),
+    # so the series can be changed or deleted from one of them on.
+    "ALTER TABLE events ADD COLUMN series_id TEXT",
+    "CREATE INDEX IF NOT EXISTS idx_events_series ON events(series_id, starts_at)",
     # tasks: the merged todos + deadlines table; nothing to alter
     # because it was created at table-creation time. Future columns
     # go here.
 )
-
-
-# ---------------------------------------------------------------------------
-# WAV helpers (pure functions; usable from tests)
-# ---------------------------------------------------------------------------
-
-
-def _validate_wav_header(header: bytes) -> None:
-    if len(header) < 12:
-        raise ValueError("WAV header too short")
-    if header[0:4] != b"RIFF" or header[8:12] != b"WAVE":
-        raise ValueError("not a RIFF/WAVE file")
-
-
-def _parse_wav_header(header: bytes) -> tuple[int, int, int]:
-    """Returns (sample_rate, channels, bits_per_sample) from the fmt chunk.
-
-    Uses the chunk walker so it works with files that have extra chunks
-    (LIST, JUNK, INFO, bext, etc.) between ``fmt `` and ``data``.
-    """
-    _validate_wav_header(header)
-    fmt = _find_chunk(header, b"fmt ")
-    if fmt is None:
-        raise ValueError("WAV has no 'fmt ' chunk")
-    if len(fmt) < 16:
-        raise ValueError("'fmt ' chunk too short")
-    channels = struct.unpack_from("<H", fmt, 2)[0]
-    sample_rate = struct.unpack_from("<I", fmt, 4)[0]
-    bits_per_sample = struct.unpack_from("<H", fmt, 14)[0]
-    return sample_rate, channels, bits_per_sample
-
-
-def _find_chunk(data: bytes, chunk_id: bytes) -> bytes | None:
-    """Return the payload of the first ``chunk_id`` in a RIFF stream.
-
-    Handles arbitrary padding between chunks (RIFF chunks are
-    word-aligned: each chunk's data is padded with a zero byte if its
-    declared size is odd). Returns ``None`` if the chunk is not found.
-    """
-    if len(data) < 12:
-        return None
-    pos = 12  # skip RIFF header
-    while pos + 8 <= len(data):
-        if data[pos : pos + 4] != chunk_id:
-            size = struct.unpack_from("<I", data, pos + 4)[0]
-            pos += 8 + size + (size & 1)  # word-aligned
-            continue
-        size = struct.unpack_from("<I", data, pos + 4)[0]
-        start = pos + 8
-        end = start + size
-        if end > len(data):
-            return data[start:]  # truncated; return what we have
-        return data[start:end]
-    return None
-
-
-def _wav_data_chunk_size(data: bytes) -> int:
-    """Return the size of the ``data`` chunk's payload, or 0 if not found."""
-    pos = 12
-    while pos + 8 <= len(data):
-        size = struct.unpack_from("<I", data, pos + 4)[0]
-        if data[pos : pos + 4] == b"data":
-            return size
-        pos += 8 + size + (size & 1)
-    return 0
-
-
-def _wav_data_offset(data: bytes) -> int | None:
-    """Return the byte offset of the ``data`` chunk payload, or None."""
-    pos = 12
-    while pos + 8 <= len(data):
-        if data[pos : pos + 4] == b"data":
-            return pos + 8
-        size = struct.unpack_from("<I", data, pos + 4)[0]
-        pos += 8 + size + (size & 1)
-    return None
-
-
-def _build_wav_header(
-    sample_rate: int, channels: int, bits_per_sample: int, data_size: int
-) -> bytes:
-    """Build a canonical 44-byte PCM WAV header (little-endian)."""
-    byte_rate = sample_rate * channels * (bits_per_sample // 8)
-    block_align = channels * (bits_per_sample // 8)
-    riff_size = 36 + data_size
-    header = bytearray(44)
-    header[0:4] = b"RIFF"
-    struct.pack_into("<I", header, 4, riff_size)
-    header[8:12] = b"WAVE"
-    header[12:16] = b"fmt "
-    struct.pack_into("<I", header, 16, 16)
-    struct.pack_into("<H", header, 20, 1)
-    struct.pack_into("<H", header, 22, channels)
-    struct.pack_into("<I", header, 24, sample_rate)
-    struct.pack_into("<I", header, 28, byte_rate)
-    struct.pack_into("<H", header, 32, block_align)
-    struct.pack_into("<H", header, 34, bits_per_sample)
-    header[36:40] = b"data"
-    struct.pack_into("<I", header, 40, data_size)
-    return bytes(header)
-
-
-def make_wav_bytes(sample_rate: int, channels: int, bits_per_sample: int, payload: bytes) -> bytes:
-    """Wrap raw PCM ``payload`` in a fresh WAV header. Useful in tests."""
-    return _build_wav_header(sample_rate, channels, bits_per_sample, len(payload)) + payload
 
 
 # ---------------------------------------------------------------------------
@@ -578,6 +527,23 @@ class Session:
     # (topic from the transcript), 'user' (renamed by hand, never
     # overwritten), or None (the device's folder name).
     title_source: str | None = None
+    # Length of the stitched audio in seconds; None until measured.
+    duration_s: float | None = None
+    # Who set ``kind`` (KIND_SOURCES), None when unknown.
+    kind_source: str | None = None
+    # Automatic retries after a failure: how many were scheduled, and
+    # when the next one runs (None: no more).
+    retry_count: int = 0
+    retry_at: str | None = None
+    # The calendar event it was matched to, if any.
+    event_id: str | None = None
+    # Audio frames the recorder lost (about 46 ms each).
+    dropped_frames: int = 0
+
+    @property
+    def waiting_for_key(self) -> bool:
+        """Ready, but not processed because an AI key is missing."""
+        return self.status == STATUS_READY and self.status_detail == WAITING_FOR_KEY
 
     def to_api_dict(self) -> dict[str, Any]:
         return {
@@ -613,6 +579,11 @@ class Session:
             "kind": self.kind,
             "kind_confidence": self.kind_confidence,
             "kind_set_at": self.kind_set_at,
+            "kind_source": self.kind_source,
+            "duration_s": self.duration_s,
+            "waiting_for_key": self.waiting_for_key,
+            "retry_at": self.retry_at,
+            "dropped_frames": self.dropped_frames,
         }
 
 
@@ -620,16 +591,12 @@ class Session:
 class Note:
     """In-memory view of a note row.
 
-    ``body_md`` is the canonical source (the user's text). ``body_html`` is
-    a pre-rendered cache kept in the row so list views don't re-render
-    on every fetch. The service layer is responsible for keeping these
-    two in sync; this dataclass is just a view.
+    ``body_md`` is the note itself (Markdown, rendered in the browser).
     """
 
     id: str
     title: str
     body_md: str
-    body_html: str | None
     source: str
     source_ref: str | None
     pinned: bool
@@ -644,7 +611,6 @@ class Note:
             "id": self.id,
             "title": self.title,
             "body_md": self.body_md,
-            "body_html": self.body_html,
             "source": self.source,
             "source_ref": self.source_ref,
             "pinned": self.pinned,
@@ -728,6 +694,8 @@ class Event:
     created_at: str
     updated_at: str
     subscription_id: str | None = None
+    all_day: bool = False
+    series_id: str | None = None
 
     def to_api_dict(self) -> dict[str, Any]:
         return {
@@ -735,6 +703,8 @@ class Event:
             "title": self.title,
             "description": self.description,
             "kind": self.kind,
+            "all_day": self.all_day,
+            "series_id": self.series_id,
             "starts_at": self.starts_at,
             "ends_at": self.ends_at,
             "location": self.location,
@@ -817,6 +787,23 @@ class Storage:
         self._session_locks: dict[str, threading.Lock] = {}
         self._session_locks_guard = threading.Lock()
         self._tls = threading.local()
+        self._generation = 0
+        self._generation_lock = threading.Lock()
+
+    @property
+    def write_generation(self) -> int:
+        """Goes up whenever a write is committed (in this process), so a
+        cache built from the database knows when to look again."""
+        return self._generation
+
+    def _wrote(self) -> None:
+        with self._generation_lock:
+            self._generation += 1
+
+    @property
+    def ffmpeg_path(self) -> str:
+        """The ffmpeg binary the server was configured with."""
+        return self._config.ffmpeg_path
 
     # --- lifecycle --------------------------------------------------------
 
@@ -844,7 +831,24 @@ class Storage:
             self._migrate_todos_to_tasks(conn)
             self._migrate_naive_started_at(conn)
             self._migrate_course_colors(conn)
+            self._migrate_all_day_events(conn)
+            # Audio sizes of recordings stitched before audio_bytes.
+            for row in conn.execute("SELECT id FROM sessions WHERE audio_bytes IS NULL").fetchall():
+                full = self.full_audio_path(row["id"])
+                if full.exists():
+                    conn.execute(
+                        "UPDATE sessions SET audio_bytes = ? WHERE id = ?",
+                        (full.stat().st_size, row["id"]),
+                    )
+            # Recordings matched before sessions.event_id: take the link
+            # from the event.
+            conn.execute(
+                "UPDATE sessions SET event_id = (SELECT e.id FROM events e "
+                "WHERE e.matched_session_id = sessions.id LIMIT 1) WHERE event_id IS NULL"
+            )
             conn.commit()
+        self._run_migrations()
+        self.retry_folder_removals()
         self._log(f"data dir: {self._data_dir}")
         self._log(f"DB ready: {self._db_path}")
 
@@ -871,6 +875,68 @@ class Storage:
                 )
         if rows:
             self._log(f"normalised started_at of {len(rows)} session(s) to UTC")
+
+    # --- numbered migrations ----------------------------------------------
+    #
+    # The base schema above is applied idempotently on every start. Changes
+    # that must run exactly once, in order, are numbered here; the database
+    # remembers the last one it has (PRAGMA user_version). Before any run,
+    # a copy of the database is kept as db/metadata.db.before-v<N>. Each
+    # migration runs in its own transaction, with the version bump.
+
+    def _migration_1(self, conn: sqlite3.Connection) -> None:
+        """Clear course ids that name a deleted course (databases from
+        before delete_course cleared them)."""
+        for table in self._COURSE_REFS:
+            conn.execute(
+                f"UPDATE {table} SET course_id = NULL WHERE course_id IS NOT NULL "
+                "AND course_id NOT IN (SELECT id FROM courses)"
+            )
+
+    _MIGRATIONS = ((1, "_migration_1"),)
+
+    @property
+    def schema_version(self) -> int:
+        with self._tx() as conn:
+            return conn.execute("PRAGMA user_version").fetchone()[0]
+
+    def _run_migrations(self) -> None:
+        current = self.schema_version
+        pending = [(v, name) for v, name in self._MIGRATIONS if v > current]
+        if not pending:
+            return
+        self.backup_database(self._db_path.with_name(f"metadata.db.before-v{pending[-1][0]}"))
+        conn = self._connect()
+        for version, name in pending:
+            try:
+                getattr(self, name)(conn)
+                conn.execute(f"PRAGMA user_version = {int(version)}")
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            self._log(f"database migrated to version {version}")
+
+    def _migrate_all_day_events(self, conn: sqlite3.Connection) -> None:
+        """Flag calendar entries imported before the all-day flag: they
+        were stored as local noon to 23:59:59 (the shape the feed parser
+        gives a date). Only feed and file events; runs once."""
+        if conn.execute("SELECT 1 FROM settings WHERE key = 'migrated_all_day'").fetchone():
+            return
+        rows = conn.execute(
+            "SELECT id, starts_at, ends_at FROM events "
+            "WHERE source IN ('subscription', 'ical_import') AND ends_at IS NOT NULL"
+        ).fetchall()
+        for row in rows:
+            start, end = timeutil.to_local(row["starts_at"]), timeutil.to_local(row["ends_at"])
+            if (
+                start is not None
+                and end is not None
+                and (start.hour, start.minute, start.second) == (12, 0, 0)
+                and (end.hour, end.minute, end.second) == (23, 59, 59)
+            ):
+                conn.execute("UPDATE events SET all_day = 1 WHERE id = ?", (row["id"],))
+        conn.execute("INSERT INTO settings (key, value) VALUES ('migrated_all_day', '1')")
 
     def _migrate_course_colors(self, conn: sqlite3.Connection) -> None:
         """Course colours were free hex values; they are now palette
@@ -960,12 +1026,40 @@ class Storage:
     @contextmanager
     def _tx(self) -> Iterator[sqlite3.Connection]:
         conn = self._connect()
+        if getattr(self._tls, "batch", 0):
+            yield conn  # inside batch(): it commits or rolls back
+            return
+        before = conn.total_changes
         try:
             yield conn
             conn.commit()
         except Exception:
             conn.rollback()
             raise
+        if conn.total_changes != before:
+            self._wrote()
+
+    @contextmanager
+    def batch(self) -> Iterator[None]:
+        """Make the writes inside one transaction: all of them land, or
+        (on an exception) none. For bulk work such as a calendar sync,
+        which would otherwise commit every event on its own."""
+        depth = getattr(self._tls, "batch", 0)
+        conn = self._connect()
+        before = conn.total_changes
+        self._tls.batch = depth + 1
+        try:
+            yield
+            if depth == 0:
+                conn.commit()
+                if conn.total_changes != before:
+                    self._wrote()
+        except BaseException:
+            if depth == 0:
+                conn.rollback()
+            raise
+        finally:
+            self._tls.batch = depth
 
     # --- per-session locks ------------------------------------------------
 
@@ -1010,8 +1104,14 @@ class Storage:
         creation and False on idempotent re-announce.
         """
         validate_session_id(session_id)
-        if expected_count < 0:
-            raise ValueError("expected_count must be >= 0")
+        if title is not None and not isinstance(title, str):
+            raise ValueError("title must be a string")
+        if (
+            isinstance(expected_count, bool)
+            or not isinstance(expected_count, int)
+            or not 1 <= expected_count <= MAX_EXPECTED_CHUNKS
+        ):
+            raise ValueError(f"expected_count must be 1 to {MAX_EXPECTED_CHUNKS}")
         if sample_rate <= 0 or channels <= 0 or bits_per_sample <= 0:
             raise ValueError("audio format fields must be positive")
         now = now_iso()
@@ -1047,9 +1147,15 @@ class Storage:
         assert sess is not None
         return sess, True
 
+    #: A session row with its received-chunk count, in one query.
+    _SESSION_SELECT = (
+        "SELECT s.*, (SELECT COUNT(*) FROM chunks c WHERE c.session_id = s.id) "
+        "AS received_count FROM sessions s"
+    )
+
     def get_session(self, session_id: str) -> Session | None:
         with self._tx() as conn:
-            row = conn.execute("SELECT * FROM sessions WHERE id = ?", (session_id,)).fetchone()
+            row = conn.execute(f"{self._SESSION_SELECT} WHERE s.id = ?", (session_id,)).fetchone()
             if row is None:
                 return None
             return self._row_to_session(conn, row)
@@ -1057,17 +1163,23 @@ class Storage:
     def list_sessions(self) -> list[Session]:
         with self._tx() as conn:
             rows = conn.execute(
-                "SELECT * FROM sessions ORDER BY created_at DESC, rowid DESC"
+                f"{self._SESSION_SELECT} ORDER BY s.created_at DESC, s.rowid DESC"
             ).fetchall()
             return [self._row_to_session(conn, r) for r in rows]
 
     def _row_to_session(self, conn: sqlite3.Connection, row: sqlite3.Row) -> Session:
-        received = conn.execute(
-            "SELECT COUNT(*) AS c FROM chunks WHERE session_id = ?",
-            (row["id"],),
-        ).fetchone()["c"]
-        full_path = self.full_audio_path(row["id"])
-        full_size = full_path.stat().st_size if full_path.exists() else 0
+        keys = row.keys()
+        if "received_count" in keys:
+            received = row["received_count"]
+        else:
+            received = conn.execute(
+                "SELECT COUNT(*) AS c FROM chunks WHERE session_id = ?",
+                (row["id"],),
+            ).fetchone()["c"]
+        full_size = row["audio_bytes"] if "audio_bytes" in keys else None
+        if full_size is None:  # not stitched yet, or from before the column
+            full_path = self.full_audio_path(row["id"])
+            full_size = full_path.stat().st_size if full_path.exists() else 0
         return Session(
             id=row["id"],
             course_id=row["course_id"],
@@ -1089,7 +1201,48 @@ class Storage:
             kind_confidence=row["kind_confidence"] if "kind_confidence" in row.keys() else None,
             kind_set_at=row["kind_set_at"] if "kind_set_at" in row.keys() else None,
             title_source=(row["title_source"] if "title_source" in row.keys() else None),
+            duration_s=row["duration_s"] if "duration_s" in row.keys() else None,
+            kind_source=row["kind_source"] if "kind_source" in row.keys() else None,
+            retry_count=row["retry_count"] if "retry_count" in row.keys() else 0,
+            retry_at=row["retry_at"] if "retry_at" in row.keys() else None,
+            event_id=row["event_id"] if "event_id" in row.keys() else None,
+            dropped_frames=row["dropped_frames"] if "dropped_frames" in row.keys() else 0,
         )
+
+    def set_dropped_frames(self, session_id: str, frames: int) -> None:
+        """Record how much audio the recorder lost (it says so when it
+        announces the upload)."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET dropped_frames = ? WHERE id = ?",
+                (max(0, int(frames)), session_id),
+            )
+
+    def set_retry(self, session_id: str, *, count: int, at: str | None) -> None:
+        """Record the automatic retries of a failed pipeline."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET retry_count = ?, retry_at = ? WHERE id = ?",
+                (count, at, session_id),
+            )
+
+    def due_retries(self, now: str) -> list[str]:
+        """Failed sessions whose automatic retry is due, oldest first."""
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id FROM sessions WHERE status = ? AND retry_at IS NOT NULL "
+                "AND retry_at <= ? ORDER BY retry_at",
+                (STATUS_FAILED, now),
+            ).fetchall()
+        return [r["id"] for r in rows]
+
+    def set_duration(self, session_id: str, seconds: float | None) -> None:
+        """Record the stitched audio's length (None forgets it)."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET duration_s = ? WHERE id = ?",
+                (None if seconds is None else float(seconds), session_id),
+            )
 
     def _write_meta_json(self, session_id: str) -> None:
         """Mirror the session row to ``meta.json`` for human inspection."""
@@ -1156,6 +1309,13 @@ class Storage:
                 """,
                 (status, status_detail, finished_at, now, session_id),
             )
+            if status == STATUS_DONE:
+                # Finished: no retry pending, and a later failure
+                # gets its automatic retries again.
+                conn.execute(
+                    "UPDATE sessions SET retry_count = 0, retry_at = NULL WHERE id = ?",
+                    (session_id,),
+                )
         self._write_meta_json(session_id)
 
     # Convenience alias for callers that prefer the shorter name.
@@ -1186,28 +1346,32 @@ class Storage:
     # equivalent; the LLM matches sessions to events, not the other way.
     EVENT_KINDS: frozenset[str] = frozenset({"lecture", "meeting", "other"})
 
-    # Allowed values for events.source. ``manual`` is created in the UI,
-    # ``ical_import`` is bulk-imported from a .ics file.
-    EVENT_SOURCES: frozenset[str] = frozenset({"manual", "ical_import"})
-
     def set_kind(
         self,
         session_id: str,
         kind: str | None,
         *,
         confidence: float | None = None,
+        source: str | None = None,
     ) -> Session:
         """Set the recording's kind (or clear it with ``None``).
 
-        The caller can supply a confidence (e.g. an LLM-assigned score).
-        A user manually setting a kind passes ``confidence=1.0`` implicitly
-        by leaving the default — the API layer normalises that.
+        The caller can supply a confidence (e.g. an LLM-assigned score)
+        and who set it (``source``, one of :data:`KIND_SOURCES`). A user
+        manually setting a kind passes ``confidence=1.0`` implicitly by
+        leaving the default — the API layer normalises that.
         """
+        if source is not None and source not in KIND_SOURCES:
+            raise ValueError(f"unknown kind source: {source!r}")
         if kind is not None and kind not in self.RECORDING_KINDS:
             raise ValueError(
                 f"unknown kind: {kind!r}; expected one of {sorted(self.RECORDING_KINDS)} or None"
             )
-        if confidence is not None and not (0.0 <= confidence <= 1.0):
+        if confidence is not None and (
+            isinstance(confidence, bool)
+            or not isinstance(confidence, (int, float))
+            or not 0.0 <= confidence <= 1.0
+        ):
             raise ValueError(f"confidence must be in [0, 1], got {confidence}")
         # When the kind is cleared (None), force-clear kind_confidence
         # too. A row with kind=NULL and kind_confidence=1.0 is
@@ -1215,16 +1379,17 @@ class Storage:
         # confidence on its own.
         if kind is None:
             confidence = None
+            source = None
         now = now_iso()
         with self._tx() as conn:
             conn.execute(
                 """
                 UPDATE sessions
-                SET kind = ?, kind_confidence = ?, kind_set_at = ?,
-                    updated_at = ?
+                SET kind = ?, kind_confidence = ?, kind_source = ?,
+                    kind_set_at = ?, updated_at = ?
                 WHERE id = ?
                 """,
-                (kind, confidence, now, now, session_id),
+                (kind, confidence, source, now, now, session_id),
             )
         self._write_meta_json(session_id)
         sess = self.get_session(session_id)
@@ -1324,8 +1489,17 @@ class Storage:
         assert updated is not None
         return updated
 
+    #: Tables whose rows name a course. Not every database has a
+    #: foreign key with ON DELETE SET NULL on these (SQLite cannot add
+    #: one to an existing table), so deleting a course clears them here.
+    _COURSE_REFS = ("sessions", "tasks", "events", "notes", "calendar_subscriptions")
+
     def delete_course(self, course_id: str) -> bool:
         with self._tx() as conn:
+            for table in self._COURSE_REFS:
+                conn.execute(
+                    f"UPDATE {table} SET course_id = NULL WHERE course_id = ?", (course_id,)
+                )
             cur = conn.execute("DELETE FROM courses WHERE id = ?", (course_id,))
             return cur.rowcount > 0
 
@@ -1371,55 +1545,6 @@ class Storage:
             sort_order=row["sort_order"] if "sort_order" in keys else 0,
             created_at=row["created_at"],
         )
-
-    def list_sessions_by_course(
-        self,
-        course_id: str | None,
-        *,
-        status: str | list[str] | None = "ready",
-        kind: str | None = None,
-    ) -> list[Session]:
-        """List sessions under a given course (or NULL course when
-        ``course_id is None``), newest first.
-
-        Filters by ``status`` (defaults to "ready") and optionally by
-        ``kind``. ``status`` may be a single value, an iterable of
-        values (any of which may match), or ``None`` to skip the
-        filter. Used by the /lectures and /meetings sidebars; after
-        M8 the post-finish pipeline can leave a session in
-        ``status='done'`` (or in transient ``transcribing``/
-        ``transcribed``/``classifying`` states), so callers
-        typically pass a list of "ready" + "done".
-
-        Accepts the legacy string ``"ready"`` for backwards
-        compatibility with callers written before the M8 pipeline.
-        """
-        clauses: list[str] = []
-        params: list[Any] = []
-        if course_id is None:
-            clauses.append("course_id IS NULL")
-        else:
-            clauses.append("course_id = ?")
-            params.append(course_id)
-        if status is not None:
-            if isinstance(status, str):
-                clauses.append("status = ?")
-                params.append(status)
-            else:
-                # Iterable of statuses: use IN (...).
-                placeholders = ",".join("?" for _ in status)
-                clauses.append(f"status IN ({placeholders})")
-                params.extend(status)
-        if kind is not None:
-            clauses.append("kind = ?")
-            params.append(kind)
-        where_sql = "WHERE " + " AND ".join(clauses)
-        with self._tx() as conn:
-            rows = conn.execute(
-                f"SELECT * FROM sessions {where_sql} ORDER BY created_at DESC, id DESC",
-                params,
-            ).fetchall()
-        return [self._row_to_session(conn, r) for r in rows]
 
     def set_session_course(
         self,
@@ -1490,20 +1615,6 @@ class Storage:
         assert sess is not None
         return sess
 
-    def count_sessions_by_course(self, course_id: str) -> int:
-        """How many ready + done sessions are linked to this
-        course. Shown next to the course name in the /lectures
-        sidebar. After M8, finished sessions can be in
-        ``status='done'`` (pipeline ran) as well as ``ready``
-        (pipeline was a no-op), so we count both.
-        """
-        with self._tx() as conn:
-            row = conn.execute(
-                "SELECT COUNT(*) AS c FROM sessions WHERE course_id = ? AND status IN (?, ?)",
-                (course_id, STATUS_READY, STATUS_DONE),
-            ).fetchone()
-        return int(row["c"])
-
     def get_artifact(
         self,
         session_id: str,
@@ -1531,6 +1642,17 @@ class Storage:
             "model": row["model"],
             "created_at": row["created_at"],
         }
+
+    def artifact_head(self, session_id: str, kind: str, chars: int = 2000) -> str:
+        """The first ``chars`` characters of an artifact ("" if none): for
+        a preview, without loading an hour-long transcript."""
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT substr(content, 1, ?) FROM artifacts WHERE session_id = ? AND kind = ? "
+                "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                (chars, session_id, kind),
+            ).fetchone()
+        return row[0] if row else ""
 
     def add_artifact(
         self,
@@ -1608,33 +1730,28 @@ class Storage:
         *,
         title: str,
         body_md: str,
-        body_html: str | None,
         source: str = "manual",
         source_ref: str | None = None,
         pinned: bool = False,
         course_id: str | None = None,
         created_at: str | None = None,
     ) -> Note:
-        """Insert a new note. The caller is responsible for the rendered
-        ``body_html`` (the service layer renders markdown and passes
-        both fields in so the row is consistent in a single insert).
-        ``created_at`` defaults to now (a voice memo's note takes the
-        recording's time).
+        """Insert a new note. ``created_at`` defaults to now (a voice
+        memo's note takes the recording's time).
         """
         now = now_iso()
         with self._tx() as conn:
             conn.execute(
                 """
                 INSERT INTO notes
-                    (id, title, body_md, body_html, source, source_ref,
+                    (id, title, body_md, source, source_ref,
                      pinned, course_id, created_at, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     note_id,
                     title,
                     body_md,
-                    body_html,
                     source,
                     source_ref,
                     1 if pinned else 0,
@@ -1658,17 +1775,11 @@ class Storage:
         *,
         title: str | None = None,
         body_md: str | None = None,
-        body_html: str | None = None,
         pinned: bool | None = None,
         course_id: Any = _UNSET,
     ) -> Note:
         """Partial update. Only fields that are not None are touched
         (``course_id``: pass None to clear it).
-
-        If ``body_md`` is updated, ``body_html`` is expected to be the
-        freshly-rendered version of the new markdown (caller's job).
-        The previous ``body_html`` is replaced wholesale — we never
-        try to merge renders.
         """
         sets: list[str] = []
         params: list[Any] = []
@@ -1678,9 +1789,6 @@ class Storage:
         if body_md is not None:
             sets.append("body_md = ?")
             params.append(body_md)
-        if body_html is not None:
-            sets.append("body_html = ?")
-            params.append(body_html)
         if pinned is not None:
             sets.append("pinned = ?")
             params.append(1 if pinned else 0)
@@ -1716,6 +1824,15 @@ class Storage:
                 (session_id,),
             ).fetchone()
         return self._row_to_note(row) if row else None
+
+    def detach_note(self, note_id: str) -> None:
+        """Make a voice memo's note an ordinary note of the user's (it
+        stays when the recording moves or goes)."""
+        with self._tx() as conn:
+            conn.execute(
+                "UPDATE notes SET source = 'manual', source_ref = NULL WHERE id = ?",
+                (note_id,),
+            )
 
     def delete_note(self, note_id: str) -> bool:
         """Delete a note. Returns True if a row was removed, False if
@@ -1769,7 +1886,6 @@ class Storage:
             id=row["id"],
             title=row["title"],
             body_md=row["body_md"],
-            body_html=row["body_html"],
             source=row["source"],
             source_ref=row["source_ref"],
             pinned=bool(row["pinned"]),
@@ -1927,10 +2043,14 @@ class Storage:
         kind: str | None = None,
         status: str | None = None,
         priority: str | None = None,
+        due_after: str | None = None,
+        due_before: str | None = None,
+        no_due: bool = False,
         limit: int = 100,
         offset: int = 0,
     ) -> tuple[list[Task], int]:
-        """List tasks with optional filters.
+        """List tasks with optional filters (``due_after`` inclusive,
+        ``due_before`` exclusive; ``no_due``: only those without one).
 
         Sort order: status (open first, then cancelled, then done),
         then by due date (overdue / dated first, no-date last), then
@@ -1951,6 +2071,14 @@ class Storage:
         if priority is not None:
             clauses.append("priority = ?")
             where_params.append(priority)
+        if due_after is not None:
+            clauses.append("due_at >= ?")
+            where_params.append(due_after)
+        if due_before is not None:
+            clauses.append("due_at < ?")
+            where_params.append(due_before)
+        if no_due:
+            clauses.append("due_at IS NULL")
         where_sql = ("WHERE " + " AND ".join(clauses)) if clauses else ""
         with self._tx() as conn:
             total = conn.execute(
@@ -2013,9 +2141,11 @@ class Storage:
         self,
         session_id: str,
         chunk_index: int,
-        payload: bytes,
+        payload: bytes | Path,
     ) -> int:
-        """Atomically write a chunk's WAV bytes. Returns byte size written.
+        """Atomically write a chunk: its bytes, or a file to copy (a
+        long web upload, which is not read into memory). Returns its
+        size.
 
         Safe to call repeatedly with the same ``chunk_index`` (a retry
         overwrites the previous final file). A torn upload leaves only
@@ -2026,9 +2156,20 @@ class Storage:
         sess = self.get_session(session_id)
         if sess is None:
             raise KeyError(session_id)
+        if isinstance(payload, Path):
+            size, digest = payload.stat().st_size, _file_sha256(payload)
+        else:
+            size, digest = len(payload), hashlib.sha256(payload).hexdigest()
+        if self.full_audio_path(session_id).exists():
+            # The audio is already stitched. The same chunk sent again
+            # (the device missed the finish reply) is fine; anything
+            # else is a different recording that reused this id.
+            if self._same_chunk(session_id, chunk_index, size, digest):
+                return size
+            raise AlreadyStored(f"session {session_id} already has its audio")
         if sess.status not in (STATUS_RECEIVING, STATUS_FAILED):
             raise RuntimeError(f"session {session_id} is {sess.status}; cannot accept chunks")
-        if chunk_index > sess.expected_count and sess.expected_count > 0:
+        if chunk_index > sess.expected_count:
             raise ValueError(
                 f"chunk_index {chunk_index} exceeds expected_count {sess.expected_count}"
             )
@@ -2041,7 +2182,11 @@ class Storage:
             tmp_path = chunks_dir / f"{_chunk_filename(chunk_index)}.tmp"
 
             with open(tmp_path, "wb") as f:
-                f.write(payload)
+                if isinstance(payload, Path):
+                    with open(payload, "rb") as src:
+                        shutil.copyfileobj(src, f, 1024 * 1024)
+                else:
+                    f.write(payload)
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp_path, final_path)
@@ -2050,13 +2195,15 @@ class Storage:
             with self._tx() as conn:
                 conn.execute(
                     """
-                    INSERT INTO chunks (session_id, chunk_index, byte_size, received_at)
-                    VALUES (?, ?, ?, ?)
+                    INSERT INTO chunks
+                        (session_id, chunk_index, byte_size, sha256, received_at)
+                    VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(session_id, chunk_index) DO UPDATE SET
                         byte_size = excluded.byte_size,
+                        sha256 = excluded.sha256,
                         received_at = excluded.received_at
                     """,
-                    (session_id, chunk_index, len(payload), now),
+                    (session_id, chunk_index, size, digest, now),
                 )
                 conn.execute(
                     "UPDATE sessions SET updated_at = ? WHERE id = ?",
@@ -2065,7 +2212,31 @@ class Storage:
             if sess.status == STATUS_FAILED:
                 self.update_status(session_id, STATUS_RECEIVING, status_detail=None)
             self._write_meta_json(session_id)
-        return len(payload)
+        return size
+
+    def _same_chunk(self, session_id: str, chunk_index: int, size: int, digest: str) -> bool:
+        """Is this (``size``, ``digest``) the chunk the session already
+        received at ``chunk_index``? Rows from before checksums were
+        kept compare by size."""
+        with self._tx() as conn:
+            row = conn.execute(
+                "SELECT byte_size, sha256 FROM chunks WHERE session_id = ? AND chunk_index = ?",
+                (session_id, chunk_index),
+            ).fetchone()
+        if row is None:
+            return False
+        if row["sha256"]:
+            return row["sha256"] == digest
+        return row["byte_size"] == size
+
+    def received_chunk_sizes(self, session_id: str) -> dict[int, int]:
+        """``{chunk index: byte size}`` of the chunks received so far."""
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT chunk_index, byte_size FROM chunks WHERE session_id = ?",
+                (session_id,),
+            ).fetchall()
+        return {r["chunk_index"]: r["byte_size"] for r in rows}
 
     def list_received_chunks(self, session_id: str) -> list[int]:
         with self._tx() as conn:
@@ -2143,6 +2314,9 @@ class Storage:
                     missing=[],
                     full_audio_size=0,
                 )
+            self.set_duration(session_id, None)  # new audio; measure again
+            with self._tx() as conn:
+                conn.execute("UPDATE sessions SET audio_bytes = ? WHERE id = ?", (size, session_id))
             self.update_status(
                 session_id,
                 STATUS_READY,
@@ -2169,6 +2343,8 @@ class Storage:
         session_dir.mkdir(parents=True, exist_ok=True)
         chunks_dir = self.chunks_dir(session_id)
 
+        if sess.expected_count < 1:
+            raise ValueError("a session needs at least one chunk")
         chunk_files: list[Path] = []
         for n in range(1, sess.expected_count + 1):
             p = self.chunk_path(session_id, n)
@@ -2234,6 +2410,8 @@ class Storage:
         matched_session_id: str | None = None,
         match_confidence: float | None = None,
         subscription_id: str | None = None,
+        all_day: bool = False,
+        series_id: str | None = None,
     ) -> Event:
         """Insert a new event. All validation is the caller's job
         (the service layer is responsible)."""
@@ -2245,8 +2423,8 @@ class Storage:
                     (id, title, description, kind, starts_at, ends_at,
                      location, source, source_ref, course_id,
                      matched_session_id, match_confidence,
-                     created_at, updated_at, subscription_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                     created_at, updated_at, subscription_id, all_day, series_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     event_id,
@@ -2264,6 +2442,8 @@ class Storage:
                     now,
                     now,
                     subscription_id,
+                    1 if all_day else 0,
+                    series_id,
                 ),
             )
         return self.get_event(event_id)  # type: ignore[return-value]
@@ -2291,6 +2471,7 @@ class Storage:
         matched_session_id: Any = _UNSET,
         match_confidence: Any = _UNSET,
         subscription_id: Any = _UNSET,
+        all_day: bool | None = None,
     ) -> Event:
         """Partial update. ``title``, ``kind``, ``starts_at``, ``source``
         use the simple None-means-don't-touch convention. The other
@@ -2335,6 +2516,9 @@ class Storage:
         if subscription_id is not _UNSET:
             sets.append("subscription_id = ?")
             params.append(subscription_id)
+        if all_day is not None:
+            sets.append("all_day = ?")
+            params.append(1 if all_day else 0)
         if not sets:
             existing = self.get_event(event_id)
             if existing is None:
@@ -2353,6 +2537,18 @@ class Storage:
         updated = self.get_event(event_id)
         assert updated is not None
         return updated
+
+    def series_from(self, event: Event) -> list[Event]:
+        """``event`` and the later events of its weekly series, in order."""
+        if not event.series_id:
+            return [event]
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT * FROM events WHERE series_id = ? AND starts_at >= ? "
+                "ORDER BY starts_at, id",
+                (event.series_id, event.starts_at),
+            ).fetchall()
+        return [self._row_to_event(r) for r in rows]
 
     def delete_event(self, event_id: str) -> bool:
         with self._tx() as conn:
@@ -2512,38 +2708,55 @@ class Storage:
         )
 
     def clear_event_match_for_session(self, session_id: str) -> int:
-        """Remove ``matched_session_id`` from any event that points at
-        ``session_id``. Returns count of rows cleared."""
+        """Unlink ``session_id`` from its event. An event that showed it
+        as its recording shows its next one (or none). Returns how many
+        events were changed."""
         with self._tx() as conn:
-            cur = conn.execute(
-                """
-                UPDATE events
-                SET matched_session_id = NULL,
-                    match_confidence = NULL,
-                    updated_at = ?
-                WHERE matched_session_id = ?
-                """,
-                (now_iso(), session_id),
+            conn.execute("UPDATE sessions SET event_id = NULL WHERE id = ?", (session_id,))
+            rows = conn.execute(
+                "SELECT id FROM events WHERE matched_session_id = ?", (session_id,)
+            ).fetchall()
+            for row in rows:
+                self._repoint_event(conn, row["id"], excluding=session_id)
+            return len(rows)
+
+    def link_session_to_event(self, session_id: str, event_id: str, confidence: float) -> None:
+        """Record that ``session_id`` was made during ``event_id``. The
+        event keeps its first recording as the one it shows."""
+        with self._tx() as conn:
+            conn.execute("UPDATE sessions SET event_id = ? WHERE id = ?", (event_id, session_id))
+            conn.execute(
+                "UPDATE events SET matched_session_id = ?, match_confidence = ?, updated_at = ? "
+                "WHERE id = ? AND (matched_session_id IS NULL OR matched_session_id = ? "
+                "OR matched_session_id NOT IN (SELECT id FROM sessions))",
+                (session_id, float(confidence), now_iso(), event_id, session_id),
             )
-            return cur.rowcount
+
+    def sessions_for_event(self, event_id: str) -> list[str]:
+        """The recordings matched to an event, oldest first."""
+        with self._tx() as conn:
+            rows = conn.execute(
+                "SELECT id FROM sessions WHERE event_id = ? ORDER BY started_at", (event_id,)
+            ).fetchall()
+        return [r["id"] for r in rows]
+
+    def _repoint_event(
+        self, conn: sqlite3.Connection, event_id: str, *, excluding: str | None
+    ) -> None:
+        """Show the event's oldest remaining recording (or none)."""
+        row = conn.execute(
+            "SELECT id FROM sessions WHERE event_id = ? AND id IS NOT ? "
+            "ORDER BY started_at LIMIT 1",
+            (event_id, excluding),
+        ).fetchone()
+        conn.execute(
+            "UPDATE events SET matched_session_id = ?, "
+            "match_confidence = CASE WHEN ? IS NULL THEN NULL ELSE match_confidence END, "
+            "updated_at = ? WHERE id = ?",
+            (row["id"] if row else None, row["id"] if row else None, now_iso(), event_id),
+        )
 
     # --- items filed from recordings (services/filing.py) -------------
-
-    def delete_untouched_filed(self, session_id: str) -> None:
-        """Remove what a recording filed that the user never touched
-        (still open, never edited), before it is filed again."""
-        with self._tx() as conn:
-            conn.execute(
-                "DELETE FROM tasks WHERE source = 'extracted' "
-                "AND source_ref = ? AND status = 'open' "
-                "AND updated_at = created_at",
-                (session_id,),
-            )
-            conn.execute(
-                "DELETE FROM events WHERE source = 'extracted' "
-                "AND source_ref = ? AND updated_at = created_at",
-                (session_id,),
-            )
 
     def unlink_filed(self, session_id: str) -> None:
         """Keep a deleted recording's filed items, minus their link."""
@@ -2566,16 +2779,78 @@ class Storage:
             return False
         self.unlink_filed(session_id)
         with self._tx() as conn:
-            # artifacts and chunks cascade; matched events are unset.
-            # Its search rows go at the next search (search.py). A voice
-            # memo's note goes with it: the note is the memo.
+            # artifacts and chunks cascade; an event that showed it shows
+            # its next recording. Its search rows go at the next search
+            # (search.py). A voice memo's note goes with it: the note is
+            # the memo.
+            shown = conn.execute(
+                "SELECT id FROM events WHERE matched_session_id = ?", (session_id,)
+            ).fetchall()
             conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+            for row in shown:
+                self._repoint_event(conn, row["id"], excluding=session_id)
             conn.execute(
                 "DELETE FROM notes WHERE source = 'voice_memo' AND source_ref = ?",
                 (session_id,),
             )
-        shutil.rmtree(self.session_dir(session_id), ignore_errors=True)
+        self._remove_folder(session_id)
         return True
+
+    #: settings key: recordings whose folder (audio) could not be removed
+    #: when they were deleted, retried at every start.
+    _PENDING_REMOVALS = "pending_folder_removals"
+
+    def _remove_folder(self, session_id: str) -> bool:
+        """Remove a deleted recording's folder. If that fails (on Windows
+        a file being played cannot be removed), it is noted and tried
+        again at the next start, so the audio does not stay behind."""
+        folder = self.session_dir(session_id)
+        shutil.rmtree(folder, ignore_errors=True)
+        pending = set(json.loads(self.get_settings().get(self._PENDING_REMOVALS) or "[]"))
+        if folder.exists():
+            log.warning("could not remove %s; trying again at the next start", folder)
+            pending.add(session_id)
+        else:
+            pending.discard(session_id)
+        self.set_setting(self._PENDING_REMOVALS, json.dumps(sorted(pending)))
+        return not folder.exists()
+
+    def retry_folder_removals(self) -> list[str]:
+        """Remove the folders of deleted recordings that stayed behind
+        (see :meth:`_remove_folder`), and log any other folder without
+        a recording. Returns the ids removed now."""
+        pending = json.loads(self.get_settings().get(self._PENDING_REMOVALS) or "[]")
+        removed = []
+        for session_id in pending:
+            if self.get_session(session_id) is None and self._remove_folder(session_id):
+                removed.append(session_id)
+        if self._sessions_dir.exists():
+            with self._tx() as conn:
+                known = {r["id"] for r in conn.execute("SELECT id FROM sessions").fetchall()}
+            strays = [
+                p.name for p in self._sessions_dir.iterdir() if p.is_dir() and p.name not in known
+            ]
+            if strays:
+                # Not removed: a folder without a row may be the only copy
+                # of a recording (a database restored from an older backup).
+                log.warning(
+                    "%d recording folder(s) have no recording in the database: %s",
+                    len(strays),
+                    ", ".join(sorted(strays)[:5]),
+                )
+        return removed
+
+    def backup_database(self, target: Path) -> None:
+        """A consistent copy of the database at ``target`` (SQLite's own
+        online backup, safe while the server runs)."""
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_suffix(target.suffix + ".tmp")
+        dst = sqlite3.connect(tmp)
+        try:
+            self._connect().backup(dst)
+        finally:
+            dst.close()
+        os.replace(tmp, target)
 
     def filed_from(self, session_id: str) -> tuple[list[Task], list[Event]]:
         """The tasks/deadlines and events a recording filed."""
@@ -2599,9 +2874,14 @@ class Storage:
         """The calendar event a recording was matched to, if any."""
         with self._tx() as conn:
             row = conn.execute(
-                "SELECT * FROM events WHERE matched_session_id = ? ORDER BY starts_at LIMIT 1",
+                "SELECT e.* FROM events e JOIN sessions s ON s.event_id = e.id WHERE s.id = ?",
                 (session_id,),
             ).fetchone()
+            if row is None:  # a link from before sessions.event_id
+                row = conn.execute(
+                    "SELECT * FROM events WHERE matched_session_id = ? ORDER BY starts_at LIMIT 1",
+                    (session_id,),
+                ).fetchone()
         return self._row_to_event(row) if row is not None else None
 
     # --- search index (search.py builds the rows) --------------------------
@@ -2719,6 +2999,8 @@ class Storage:
             ),
             match_confidence=(row["match_confidence"] if "match_confidence" in keys else None),
             subscription_id=(row["subscription_id"] if "subscription_id" in keys else None),
+            all_day=bool(row["all_day"]) if "all_day" in keys else False,
+            series_id=row["series_id"] if "series_id" in keys else None,
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
@@ -2735,7 +3017,7 @@ class Storage:
         self,
         session_id: str,
         title: str,
-        audio_bytes: bytes,
+        audio_bytes: bytes | Path,
         started_at: str,
     ) -> Session:
         """Create a session, write one canonical AAC chunk, finish in

@@ -17,14 +17,60 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 import config as config_mod  # noqa: E402
-import storage  # noqa: E402
 from app import create_app  # noqa: E402
+from services import llm as _llm  # noqa: E402
+
+# AI-call retries (llm.RETRY_DELAYS) happen without waiting in tests.
+_llm._sleep = lambda _seconds: None
+
+
+class StubAI(_llm.LLMProvider):
+    """A working AI with fixed answers, for tests about what happens
+    around the AI (queue, sweep, uploads). The test config has no keys,
+    so without it recordings wait for one."""
+
+    name = "stub-ai"
+
+    def transcribe(self, audio_path):
+        return "[00:00] Speaker 1: hello"
+
+    def classify(self, transcript):
+        return _llm.Classification(kind="other", confidence=0.5)
+
+    def summarize(self, transcript, kind=None):
+        return _llm.Summary(text="A summary.", key_points=[])
+
+    def extract(self, transcript, kind, recorded_at=None):
+        return []
+
+    def suggest_title(self, transcript):
+        return ""
+
 
 # Real ffmpeg when the host has one (uploads are transcoded to AAC at
 # ingest now, so upload/stitch tests need it); a dummy path otherwise,
 # with skipUnless(HAS_FFMPEG) guarding the tests that require it.
 FFMPEG_PATH = shutil.which("ffmpeg") or "ffmpeg-nonexistent-test-binary"
 HAS_FFMPEG = shutil.which("ffmpeg") is not None
+
+
+def make_wav_bytes(sample_rate: int, channels: int, bits_per_sample: int, payload: bytes) -> bytes:
+    """Raw PCM ``payload`` in a canonical 44-byte WAV header."""
+    import struct
+
+    block_align = channels * (bits_per_sample // 8)
+    header = b"RIFF" + struct.pack("<I", 36 + len(payload)) + b"WAVEfmt "
+    header += struct.pack(
+        "<IHHIIHH",
+        16,
+        1,
+        channels,
+        sample_rate,
+        sample_rate * block_align,
+        block_align,
+        bits_per_sample,
+    )
+    return header + b"data" + struct.pack("<I", len(payload)) + payload
 
 
 def skip_without_ffmpeg(test_item):
@@ -51,11 +97,19 @@ class LRTestCase(unittest.TestCase):
         # on the post-upload status are deterministic. (Production
         # runs them in a background thread.)
         self.app.config["AFTERWORD_PIPELINE_BACKGROUND"] = False
-        # No calendar fetching from the network in tests.
+        # No calendar fetching from the network in tests, and no
+        # scheduled backups.
         self.app.config["AFTERWORD_SUBSCRIPTION_SYNC"] = False
+        self.app.config["AFTERWORD_BACKUPS"] = False
+        self.app.config["AFTERWORD_BACKFILL"] = False
         self.client = self.app.test_client()
 
     def tearDown(self) -> None:
+        # Stop this app's background threads (worker, ticker, schedulers);
+        # otherwise they outlive the test and its temp folder.
+        from web.pipeline import stop_all_background
+
+        stop_all_background()
         # Release any per-thread SQLite handles by dropping the app.
         try:
             self.app.config["AFTERWORD_STORAGE"]._tls.conn.close()  # type: ignore[attr-defined]
@@ -74,8 +128,13 @@ class LRTestCase(unittest.TestCase):
 
     # --- helpers ---------------------------------------------------------
 
+    def use_stub_ai(self) -> None:
+        """Process recordings with :class:`StubAI` instead of waiting
+        for an API key."""
+        self.app.config["AFTERWORD_LLM_PROVIDERS"] = {"transcript": StubAI(), "text": StubAI()}
+
     def make_wav(self, payload: bytes = b"\x00\x00\x00\x00" * 64) -> bytes:
-        return storage.make_wav_bytes(22050, 1, 32, payload)
+        return make_wav_bytes(22050, 1, 32, payload)
 
     def make_aac_bytes(self, seconds: float = 1.0) -> bytes:
         """Real ADTS AAC produced from a tiny WAV via ffmpeg.
@@ -84,7 +143,7 @@ class LRTestCase(unittest.TestCase):
         """
         from services import transcode as tx
 
-        wav = storage.make_wav_bytes(
+        wav = make_wav_bytes(
             22050,
             1,
             32,

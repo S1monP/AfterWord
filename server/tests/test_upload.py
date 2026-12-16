@@ -75,6 +75,10 @@ class UploadPageTests(LRTestCase):
 class WavUploadTests(LRTestCase):
     """A WAV upload is transcoded to canonical AAC at ingest."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        self.use_stub_ai()
+
     @skip_without_ffmpeg
     def test_wav_upload_transcoded_to_aac(self) -> None:
         wav = _make_wav_bytes()
@@ -211,6 +215,10 @@ class NonCanonicalUploadTests(LRTestCase):
     """Non-AAC uploads need ffmpeg; the 503 path is tested by
     pointing the app at a nonexistent binary explicitly (conftest
     uses the real ffmpeg when one is installed)."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.use_stub_ai()
 
     def test_upload_without_ffmpeg_returns_503(self) -> None:
         from dataclasses import replace
@@ -372,3 +380,98 @@ class TranscodeUnitTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class UploadDateTests(LRTestCase):
+    """An uploaded recording is dated when it was made, not when it
+    arrived."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.use_stub_ai()
+
+    def _upload(self, **form):
+        r = self.client.post(
+            "/api/v1/uploads/audio",
+            data={"file": (_io_bytes(_make_wav_bytes()), "old.wav"), **form},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r.status_code, 201, r.get_data(as_text=True))
+        return r.get_json()["session"]
+
+    @skip_without_ffmpeg
+    def test_the_date_on_the_form_is_used(self):
+        sess = self._upload(started_at="2026-03-02T09:15")  # local (London, winter)
+        self.assertEqual(sess["started_at"], "2026-03-02T09:15:00Z")
+
+    @skip_without_ffmpeg
+    def test_a_future_or_bad_date_falls_back_to_now(self):
+        import storage
+
+        for bad in ("2999-01-01T10:00", "yesterday"):
+            with self.subTest(bad=bad):
+                before = storage.now_iso()
+                sess = self._upload(started_at=bad)
+                self.assertGreaterEqual(sess["started_at"], before[:16])
+
+
+class LongUploadTests(LRTestCase):
+    """A web upload is stored as a single chunk, whatever its length:
+    the device's per-chunk limit does not apply to it."""
+
+    @skip_without_ffmpeg
+    def test_an_upload_longer_than_a_device_chunk_is_stored(self):
+        import storage
+
+        store = self.app.config["AFTERWORD_STORAGE"]
+        aac = self.make_aac_bytes(1.0)
+        big = aac * (storage.MAX_CHUNK_BYTES // len(aac) + 2)  # ADTS frames concatenate
+        self.assertGreater(len(big), storage.MAX_CHUNK_BYTES)
+        sess = store.ingest_single_audio("ab12_long", "Long lecture", big, "2026-01-15T10:00:00Z")
+        self.assertEqual(sess.full_audio_size, len(big))
+
+
+class FfmpegInputTests(LRTestCase):
+    @skip_without_ffmpeg
+    def test_a_playlist_pointing_at_a_url_is_not_fetched(self):
+        from services import transcode
+
+        playlist = self._tmpdir / "trick.m3u8"
+        playlist.write_text("#EXTM3U\n#EXTINF:1,\nhttp://127.0.0.1:9/x.ts\n#EXT-X-ENDLIST\n")
+        with self.assertRaises(transcode.TranscodeError):
+            transcode.transcode_to_aac(
+                playlist, self._tmpdir / "out.aac", ffmpeg_path=self._cfg.ffmpeg_path
+            )
+
+    def test_every_ffmpeg_and_ffprobe_input_is_local_files_only(self):
+        from unittest import mock
+
+        from services import transcode
+
+        src = self._tmpdir / "in.wav"
+        src.write_bytes(self.make_wav())
+        seen = []
+
+        def fake_run(cmd, *a, **kw):
+            seen.append(list(cmd))
+            return mock.Mock(returncode=1, stdout="", stderr="")
+
+        with (
+            mock.patch.object(transcode.subprocess, "run", side_effect=fake_run),
+            mock.patch.object(transcode, "ffmpeg_available", return_value=True),
+            mock.patch.object(transcode, "ffprobe_available", return_value=True),
+        ):
+            transcode.probe_duration(src)
+            transcode.probe_creation_time(src)
+            transcode.decode_duration(src)
+            try:
+                transcode.transcode_to_aac(src, self._tmpdir / "o.aac")
+            except transcode.TranscodeError:
+                pass
+        self.assertGreaterEqual(len(seen), 4)
+        for cmd in seen:
+            with self.subTest(cmd=cmd[:3]):
+                at = cmd.index("-protocol_whitelist")
+                self.assertEqual(cmd[at + 1], "file")
+                if "-i" in cmd:
+                    self.assertLess(at, cmd.index("-i"))

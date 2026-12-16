@@ -62,15 +62,18 @@ class DeviceFlowTests(LRTestCase):
         self.assertEqual(len(listed), 1)
         self.assertEqual(listed[0]["title"], "CS101 Lecture 1")
 
-        # 4) finish → pipeline runs end-to-end → status='done'
+        # 4) finish → stitched; with no API keys (the test config) the
+        # recording waits, unprocessed and unsorted, for a key.
         r = self.client.post("/api/v1/sessions/abcdef1234567890/finish")
         self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
         body = r.get_json()
         self.assertTrue(body["ok"])
-        self.assertEqual(body["session"]["status"], "done")
-        # No-op classifier returns 'other' (low confidence).
-        self.assertEqual(body["session"]["kind"], "other")
+        self.assertEqual(body["session"]["status"], "ready")
+        self.assertTrue(body["session"]["waiting_for_key"])
+        self.assertIsNone(body["session"]["kind"])
         self.assertIsNotNone(body["session"]["full_audio_url"])
+        store = self.app.config["AFTERWORD_STORAGE"]
+        self.assertIsNone(store.get_artifact("abcdef1234567890", "transcript"))
 
     def test_finish_with_missing_chunks_returns_409(self) -> None:
         self.client.post(
@@ -728,6 +731,10 @@ class PipelineResilienceTests(LRTestCase):
     """Background FIFO worker, finish idempotency across restarts,
     and the boot sweep that recovers sessions stranded mid-pipeline."""
 
+    def setUp(self) -> None:
+        super().setUp()
+        self.use_stub_ai()
+
     def _announce_and_fill(self, sid: str, n: int = 1) -> None:
         self.client.post(
             "/api/v1/sessions",
@@ -949,3 +956,337 @@ class PipelineResilienceTests(LRTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SessionIdReuseTests(LRTestCase):
+    """A recording whose id is already stored (the device reused a
+    folder name) is refused with ``already_stored``; the same chunk
+    sent again after a lost finish reply is accepted."""
+
+    def _upload(self, sid: str, payload: bytes) -> int:
+        self.client.post("/api/v1/sessions", json={"id": sid, "expected_count": 1})
+        return self.client.put(
+            f"/api/v1/sessions/{sid}/chunks/1", data=payload, content_type="audio/wav"
+        ).status_code
+
+    def _stored(self, sid: str, status: str) -> bytes:
+        first = self.make_wav(b"\x01" * 400)
+        self.assertEqual(self._upload(sid, first), 200)
+        self.assertEqual(self.client.post(f"/api/v1/sessions/{sid}/finish").status_code, 200)
+        store = self.app.config["AFTERWORD_STORAGE"]
+        with store._tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET status = ?, status_detail = 'x' WHERE id = ?", (status, sid)
+            )
+        return store.full_audio_path(sid).read_bytes()
+
+    def test_a_different_recording_is_refused_whatever_the_status(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        for status in (storage.STATUS_DONE, storage.STATUS_FAILED):
+            with self.subTest(status=status):
+                sid = f"ab12_rec_{status}"
+                audio = self._stored(sid, status)
+                r = self.client.put(
+                    f"/api/v1/sessions/{sid}/chunks/1",
+                    data=self.make_wav(b"\x02" * 900),
+                    content_type="audio/wav",
+                )
+                self.assertEqual(r.status_code, 409)
+                self.assertEqual(r.get_json()["error"], "already_stored")
+                self.assertEqual(store.full_audio_path(sid).read_bytes(), audio)
+                self.assertEqual(store.get_session(sid).status, status)
+
+    def test_the_same_chunk_again_is_accepted_and_finish_is_idempotent(self):
+        sid = "ab12_rec_same"
+        audio = self._stored(sid, storage.STATUS_DONE)
+        again = self.make_wav(b"\x01" * 400)
+        self.assertEqual(self._upload(sid, again), 200)
+        r = self.client.post(f"/api/v1/sessions/{sid}/finish")
+        self.assertEqual((r.status_code, r.get_json()["reason"]), (200, "already_ready"))
+        store = self.app.config["AFTERWORD_STORAGE"]
+        self.assertEqual(store.full_audio_path(sid).read_bytes(), audio)
+
+    def test_chunks_are_checksummed(self):
+        sid = "ab12_rec_sum"
+        payload = self.make_wav(b"\x03" * 100)
+        self._upload(sid, payload)
+        store = self.app.config["AFTERWORD_STORAGE"]
+        with store._tx() as conn:
+            row = conn.execute("SELECT sha256 FROM chunks WHERE session_id = ?", (sid,)).fetchone()
+        import hashlib
+
+        self.assertEqual(row["sha256"], hashlib.sha256(payload).hexdigest())
+
+
+class DeviceInputBoundsTests(LRTestCase):
+    """The device endpoints refuse counts and sizes no recorder sends."""
+
+    def _announce(self, **fields):
+        return self.client.post("/api/v1/sessions", json={"id": "ab12_bounds", **fields})
+
+    def test_expected_count_must_be_given_and_in_range(self):
+        for fields in ({}, {"expected_count": 0}, {"expected_count": -1}, {"expected_count": 501}):
+            with self.subTest(fields=fields):
+                r = self._announce(**fields)
+                self.assertEqual(r.status_code, 400, r.get_json())
+        self.assertEqual(self._announce(expected_count=500).status_code, 201)
+
+    def test_chunks_past_the_count_are_refused(self):
+        self._announce(expected_count=1)
+        r = self.client.put(
+            "/api/v1/sessions/ab12_bounds/chunks/7", data=self.make_wav(), content_type="audio/wav"
+        )
+        self.assertEqual(r.status_code, 409)
+
+    def test_an_oversized_chunk_is_refused(self):
+        self._announce(expected_count=1)
+        big = b"\0" * (storage.MAX_CHUNK_BYTES + 1)
+        r = self.client.put("/api/v1/sessions/ab12_bounds/chunks/1", data=big)
+        self.assertEqual(r.status_code, 413)
+        store = self.app.config["AFTERWORD_STORAGE"]
+        self.assertEqual(store.list_received_chunks("ab12_bounds"), [])
+
+    def test_a_session_with_no_chunks_is_never_stitched(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        self._announce(expected_count=1)
+        with store._tx() as conn:  # a row from before the bound
+            conn.execute("UPDATE sessions SET expected_count = 0 WHERE id = 'ab12_bounds'")
+        r = self.client.post("/api/v1/sessions/ab12_bounds/finish")
+        self.assertNotEqual(r.status_code, 200)
+        self.assertFalse(store.full_audio_path("ab12_bounds").exists())
+
+
+class _CountingAI:
+    """A working AI that counts transcriptions and classifications and
+    can fail its summary once."""
+
+    name = "counting"
+    configured = True
+
+    def __init__(self, kind="lecture", fail_summary=False):
+        self.kind, self.fail_summary = kind, fail_summary
+        self.transcribed = self.classified = 0
+
+    def transcribe(self, audio_path):
+        self.transcribed += 1
+        return "[00:00] Speaker 1: hello"
+
+    def classify(self, transcript):
+        from services.llm import Classification
+
+        self.classified += 1
+        return Classification(kind=self.kind, confidence=0.7)
+
+    def summarize(self, transcript, kind=None):
+        from services.llm import LLMError, Summary
+
+        if self.fail_summary:
+            self.fail_summary = False
+            raise LLMError("HTTP 429 rate limited")
+        return Summary(text="A summary.", key_points=[])
+
+    def extract(self, transcript, kind, recorded_at=None):
+        return []
+
+    def suggest_title(self, transcript):
+        return ""
+
+
+class ReprocessTests(LRTestCase):
+    """Retry resumes from what is stored; "from scratch" redoes it; a
+    ready recording is picked up again at start."""
+
+    def _recording(self, ai):
+        self.app.config["AFTERWORD_LLM_PROVIDERS"] = {"transcript": ai, "text": ai}
+        sid = "ab12_reprocess"
+        self.client.post("/api/v1/sessions", json={"id": sid, "expected_count": 1})
+        self.client.put(f"/api/v1/sessions/{sid}/chunks/1", data=self.make_wav(b"\x01" * 300))
+        self.client.post(f"/api/v1/sessions/{sid}/finish")
+        return sid, self.app.config["AFTERWORD_STORAGE"]
+
+    def test_retry_after_a_failed_summary_does_not_transcribe_again(self):
+        ai = _CountingAI(fail_summary=True)
+        sid, store = self._recording(ai)
+        self.assertEqual(store.get_session(sid).status, "failed")
+        r = self.client.post(f"/api/v1/sessions/{sid}/transcribe")
+        self.assertEqual(r.status_code, 200, r.get_json())
+        self.assertEqual(store.get_session(sid).status, "done")
+        self.assertEqual(ai.transcribed, 1)
+
+    def test_from_scratch_transcribes_again_and_reguesses_an_ai_kind(self):
+        ai = _CountingAI(kind="lecture")
+        sid, store = self._recording(ai)
+        ai.kind = "meeting"
+        r = self.client.post(f"/api/v1/sessions/{sid}/transcribe", json={"from_scratch": True})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual((ai.transcribed, ai.classified), (2, 2))
+        self.assertEqual(store.get_session(sid).kind, "meeting")
+
+    def test_from_scratch_keeps_a_kind_set_by_hand(self):
+        ai = _CountingAI(kind="lecture")
+        sid, store = self._recording(ai)
+        self.client.post(f"/api/v1/sessions/{sid}/kind", json={"kind": "meeting"})
+        ai.kind = "other"
+        self.client.post(f"/api/v1/sessions/{sid}/transcribe", json={"from_scratch": True})
+        self.assertEqual(store.get_session(sid).kind, "meeting")
+        self.assertEqual(ai.classified, 1)
+
+    def test_in_production_retry_is_queued_and_returns_at_once(self):
+        ai = _CountingAI(fail_summary=True)
+        sid, store = self._recording(ai)
+        self.app.config["AFTERWORD_PIPELINE_BACKGROUND"] = True
+        r = self.client.post(f"/api/v1/sessions/{sid}/transcribe")
+        self.assertEqual((r.status_code, r.get_json()["reason"]), (202, "queued"))
+        for _ in range(100):
+            if store.get_session(sid).status == "done":
+                break
+            time.sleep(0.05)
+        self.assertEqual(store.get_session(sid).status, "done")
+        self.assertEqual(ai.transcribed, 1)
+
+    def test_a_ready_recording_with_a_transcript_is_resumed_at_start(self):
+        # "Move to" drops the summary and leaves it ready; the server
+        # stops before the worker gets to it.
+        ai = _CountingAI(kind="lecture")
+        sid, store = self._recording(ai)
+        store.delete_artifacts(sid, "summary", "extraction")
+        store.set_status(sid, "ready", status_detail=None)
+        self.app.config["AFTERWORD_PIPELINE_BACKGROUND"] = True
+        self.assertIn(sid, sweep_stranded_sessions(self.app))
+        for _ in range(100):
+            if store.get_session(sid).status == "done":
+                break
+            time.sleep(0.05)
+        self.assertEqual(store.get_session(sid).status, "done")
+        self.assertIsNotNone(store.get_artifact(sid, "summary"))
+        self.assertEqual(ai.transcribed, 1)
+
+
+class AutoRetryTests(LRTestCase):
+    """A recording that failed in an AI step is retried by itself after
+    10 minutes, then an hour, then left failed."""
+
+    def _failed(self):
+        ai = _CountingAI(fail_summary=True)
+        self.app.config["AFTERWORD_LLM_PROVIDERS"] = {"transcript": ai, "text": ai}
+        sid = "ab12_autoretry"
+        self.client.post("/api/v1/sessions", json={"id": sid, "expected_count": 1})
+        self.client.put(f"/api/v1/sessions/{sid}/chunks/1", data=self.make_wav(b"\x01" * 300))
+        self.client.post(f"/api/v1/sessions/{sid}/finish")
+        return sid, ai, self.app.config["AFTERWORD_STORAGE"]
+
+    def _make_due(self, store, sid):
+        with store._tx() as conn:
+            conn.execute(
+                "UPDATE sessions SET retry_at = '2000-01-01T00:00:00Z' WHERE id = ?", (sid,)
+            )
+
+    def test_a_failure_plans_a_retry_that_then_runs(self):
+        from web.pipeline import run_due_retries
+
+        sid, ai, store = self._failed()
+        sess = store.get_session(sid)
+        self.assertEqual((sess.status, sess.retry_count), ("failed", 1))
+        self.assertIsNotNone(sess.retry_at)
+        self.assertEqual(run_due_retries(self.app), [])  # not due yet
+        self._make_due(store, sid)
+        self.assertEqual(run_due_retries(self.app), [sid])
+        sess = store.get_session(sid)
+        self.assertEqual((sess.status, sess.retry_count, sess.retry_at), ("done", 0, None))
+        self.assertEqual(ai.transcribed, 1)  # resumed, not transcribed again
+
+    def test_after_two_retries_it_is_left_failed(self):
+        from web.pipeline import run_due_retries
+
+        sid, ai, store = self._failed()
+        for _ in range(2):
+            ai.fail_summary = True
+            self._make_due(store, sid)
+            run_due_retries(self.app)
+        sess = store.get_session(sid)
+        self.assertEqual((sess.status, sess.retry_count, sess.retry_at), ("failed", 2, None))
+
+    def test_the_reader_says_when_it_is_tried_again(self):
+        sid, _, _ = self._failed()
+        body = self.client.get(f"/other?session={sid}").get_data(as_text=True)
+        self.assertIn("It is tried again by itself at", body)
+
+
+class FailedBadgeTests(LRTestCase):
+    def test_the_nav_counts_failed_recordings_per_page(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        store.upsert_session(
+            "ab12_failed",
+            title="x",
+            expected_count=1,
+            sample_rate=22050,
+            channels=1,
+            bits_per_sample=16,
+            started_at="2026-01-15T10:00:00Z",
+        )
+        store.set_kind("ab12_failed", "lecture", confidence=0.9, source="ai")
+        store.update_status("ab12_failed", "failed", status_detail="boom")
+        body = self.client.get("/").get_data(as_text=True)
+        self.assertIn('<span class="nav__alert">1 failed</span>', body)
+        self.assertIn("Lectures · 1 · 1 failed", body)
+
+
+class ResumeTests(LRTestCase):
+    """Announcing again tells the device which chunks the server has, so
+    an interrupted upload continues instead of starting over."""
+
+    def test_announce_lists_the_chunks_already_received(self):
+        sid = "ab12_rec_2026-01-15T100512"
+        first = self.client.post("/api/v1/sessions", json={"id": sid, "expected_count": 3})
+        self.assertEqual(first.get_json()["chunks"], {})
+        one = self.make_wav(b"\x01" * 300)
+        self.client.put(f"/api/v1/sessions/{sid}/chunks/1", data=one)
+        self.client.put(f"/api/v1/sessions/{sid}/chunks/2", data=self.make_wav(b"\x02" * 30))
+        again = self.client.post("/api/v1/sessions", json={"id": sid, "expected_count": 3})
+        self.assertEqual(
+            again.get_json()["chunks"], {"1": len(one), "2": len(self.make_wav(b"\x02" * 30))}
+        )
+
+    def test_a_stitched_session_lists_nothing(self):
+        sid = "ab12_rec_2026-01-15T100513"
+        self.client.post("/api/v1/sessions", json={"id": sid, "expected_count": 1})
+        self.client.put(f"/api/v1/sessions/{sid}/chunks/1", data=self.make_wav(b"\x01" * 300))
+        self.client.post(f"/api/v1/sessions/{sid}/finish")
+        again = self.client.post("/api/v1/sessions", json={"id": sid, "expected_count": 1})
+        self.assertEqual(again.get_json()["chunks"], {})
+
+    def test_device_folder_names_with_seconds_are_placeholders(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        for title in ("rec_2026-01-15T1005", "rec_2026-01-15T100512", "rec_2026-01-15T100512_4821"):
+            with self.subTest(title=title):
+                sess, _ = store.upsert_session(
+                    f"ab12_{title[-6:]}",
+                    title=title,
+                    expected_count=1,
+                    sample_rate=22050,
+                    channels=1,
+                    bits_per_sample=16,
+                    started_at="2026-01-15T10:05:12Z",
+                )
+                self.assertTrue(storage.title_is_placeholder(sess))
+
+
+class DroppedAudioTests(LRTestCase):
+    def test_lost_audio_from_the_recorder_is_kept_and_shown(self):
+        sid = "ab12_rec_2026-01-15T100514"
+        r = self.client.post(
+            "/api/v1/sessions", json={"id": sid, "expected_count": 1, "dropped_frames": 65}
+        )
+        self.assertEqual(r.get_json()["session"]["dropped_frames"], 65)
+        store = self.app.config["AFTERWORD_STORAGE"]
+        store.set_kind(sid, "other", confidence=0.5, source="ai")
+        body = self.client.get(f"/other?session={sid}").get_data(as_text=True)
+        self.assertIn("lost about 3 s of audio", body)
+
+    def test_a_bad_count_is_refused(self):
+        for bad in (-1, "x", True):
+            r = self.client.post(
+                "/api/v1/sessions",
+                json={"id": "ab12_bad", "expected_count": 1, "dropped_frames": bad},
+            )
+            self.assertEqual(r.status_code, 400, bad)

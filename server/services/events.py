@@ -43,6 +43,9 @@ MAX_REPEAT_OCCURRENCES = 52
 KINDS: frozenset[str] = frozenset({"lecture", "meeting", "other"})
 # 'extracted': filed from a recording (services/filing.py).
 SOURCES: frozenset[str] = frozenset({"manual", "ical_import", "subscription", "extracted"})
+#: What a subscribed calendar sets on its events (the event form shows
+#: these locked); the user may still change the kind and the course.
+FEED_OWNED = ("title", "starts_at", "ends_at", "location", "description", "source", "source_ref")
 
 # Match window for session→event matching. A session that started up
 # to 10 minutes before ``event_starts_at`` is still considered a
@@ -205,6 +208,17 @@ def _validate_ends_at(
 # --- Match confidence math --------------------------------------------------
 
 
+def _length_seconds(ev: Event) -> float:
+    """An event's length; one without an end counts as an hour, the
+    window the matcher gives it."""
+    try:
+        start = _parse_iso(ev.starts_at)
+        end = _parse_iso(ev.ends_at) if ev.ends_at else start + _dt.timedelta(hours=1)
+    except ValueError:
+        return float("inf")
+    return max(0.0, (end - start).total_seconds())
+
+
 def suggest_match_confidence(
     session_started_at: str,
     event_starts_at: str,
@@ -243,21 +257,13 @@ def suggest_match_confidence(
     # right). This matches the docstring.
     left_span = (start_dt - window_start).total_seconds()
     right_span = (end_dt - start_dt).total_seconds()
+    # Both spans are positive here: the pre-window is a fixed length, and
+    # a start after a zero-length event's end was refused above.
     if session_dt <= start_dt:
-        if left_span <= 0:
-            # Degenerate: event_start == window_start. Anything inside
-            # the pre-window scores 0.7; outside scores None.
-            return 0.7 if session_dt >= window_start else None
         pos = (session_dt - window_start).total_seconds() / left_span
-        pos = max(0.0, min(1.0, pos))
-        return 0.5 + 0.5 * pos
     else:
-        if right_span <= 0:
-            # Event start == event end: only an instant at event start.
-            return 1.0 if session_dt == start_dt else (0.5 if session_dt > window_start else None)
         pos = (end_dt - session_dt).total_seconds() / right_span
-        pos = max(0.0, min(1.0, pos))
-        return 0.5 + 0.5 * pos
+    return 0.5 + 0.5 * max(0.0, min(1.0, pos))
 
 
 # --- Service ----------------------------------------------------------------
@@ -281,6 +287,7 @@ class EventsService:
         source: str = "manual",
         source_ref: str | None = None,
         course_id: str | None = None,
+        series_id: str | None = None,
     ) -> Event:
         title = _validate_title(title)
         kind = _validate_kind(kind)
@@ -311,13 +318,29 @@ class EventsService:
             source=source,
             source_ref=source_ref,
             course_id=course_id,
+            series_id=series_id,
         )
 
     def update(self, event_id: str, **fields: Any) -> Event:
+        """Change some of an event's fields. An event from a subscribed
+        calendar keeps what the calendar owns (:data:`FEED_OWNED`): only
+        its kind and course change here. Raises ``ValueError`` for an
+        invalid value, or an end before the start."""
         if not isinstance(event_id, str) or not event_id:
             raise ValueError("event_id is required")
-        if self._store.get_event(event_id) is None:
+        existing = self._store.get_event(event_id)
+        if existing is None:
             raise KeyError(event_id)
+        if existing.subscription_id:
+            owned = sorted(
+                f for f in FEED_OWNED if f in fields and fields[f] != getattr(existing, f)
+            )
+            if owned:
+                raise ValueError(
+                    "this event comes from a subscribed calendar, which sets its "
+                    + ", ".join(owned)
+                    + "; change it there"
+                )
         cleaned: dict[str, Any] = {}
         if "title" in fields:
             cleaned["title"] = _validate_title(fields["title"])
@@ -328,11 +351,14 @@ class EventsService:
         if "starts_at" in fields:
             cleaned["starts_at"] = _validate_starts_at(fields["starts_at"])
         if "ends_at" in fields:
-            effective_starts = cleaned.get("starts_at") or self._store.get_event(event_id).starts_at
+            effective_starts = cleaned.get("starts_at") or existing.starts_at
             cleaned["ends_at"] = _validate_ends_at(
                 fields["ends_at"],
                 starts_at=effective_starts,
             )
+        elif "starts_at" in cleaned and existing.ends_at:
+            # A new start must not pass the end it keeps.
+            _validate_ends_at(existing.ends_at, starts_at=cleaned["starts_at"])
         if "description" in fields:
             cleaned["description"] = _validate_optional_text(
                 fields["description"],
@@ -414,9 +440,11 @@ class EventsService:
         start_local = starts_dt.astimezone(tz)
         end_local = _parse_iso(ends_norm).astimezone(tz) if ends_norm else None
         first: Event | None = None
+        series_id = uuid.uuid4().hex if weeks > 1 else None
         for k in range(weeks):
             step = _dt.timedelta(days=7 * k)
             ev = self.create(
+                series_id=series_id,
                 title=title,
                 kind=kind,
                 starts_at=_fmt_iso(start_local + step),
@@ -431,6 +459,48 @@ class EventsService:
                 first = ev
         assert first is not None
         return first, weeks
+
+    def series_count(self, event: Event) -> int:
+        """How many events of its series start with it or later."""
+        return len(self._store.series_from(event))
+
+    def update_series(self, event_id: str, **fields: Any) -> int:
+        """Apply an edit to an event and the later events of its weekly
+        series: the same title, kind, course, place and description, and
+        the same move of the start (and length) as this one. Returns how
+        many events changed. Raises like :meth:`update`."""
+        event = self._store.get_event(event_id)
+        if event is None:
+            raise KeyError(event_id)
+        later = self._store.series_from(event)[1:]
+        tz = timeutil.local_tz()
+        old_start = _parse_iso(event.starts_at).astimezone(tz)
+        with self._store.batch():
+            updated = self.update(event_id, **fields)
+            new_start = _parse_iso(updated.starts_at).astimezone(tz)
+            new_end = _parse_iso(updated.ends_at).astimezone(tz) if updated.ends_at else None
+            shared = {k: v for k, v in fields.items() if k not in ("starts_at", "ends_at")}
+            for ev in later:
+                # Same weekday and time of day, in local wall-clock time.
+                start = _dt.datetime.combine(
+                    _parse_iso(ev.starts_at).astimezone(tz).date()
+                    + (new_start.date() - old_start.date()),
+                    new_start.timetz(),
+                )
+                moved = dict(shared, starts_at=_fmt_iso(start))
+                moved["ends_at"] = _fmt_iso(start + (new_end - new_start)) if new_end else None
+                self.update(ev.id, **moved)
+        return 1 + len(later)
+
+    def delete_series(self, event_id: str) -> int:
+        """Delete an event and the later events of its weekly series.
+        Recordings made in them stay. Returns how many went."""
+        event = self._store.get_event(event_id)
+        if event is None:
+            return 0
+        with self._store.batch():
+            gone = [ev for ev in self._store.series_from(event) if self.delete(ev.id)]
+        return len(gone)
 
     def delete(self, event_id: str) -> bool:
         """Delete an event. One from a calendar subscription stays
@@ -487,6 +557,17 @@ class EventsService:
         ``matched_session_id`` on the event is NOT touched here —
         this is read-only. Use :meth:`match_session` to commit.
         """
+        found = self.suggest_match_scored(session_id)
+        return found[0] if found else None
+
+    def suggest_match_scored(self, session_id: str) -> tuple[Event, float] | None:
+        """:meth:`suggest_match` with the match's 0..1 score.
+
+        All-day entries (holidays, term markers) never match. Of the
+        events whose window covers the start, the shortest wins (a
+        tutorial inside a lab block), then the higher score (the next
+        lecture over the end of the previous one).
+        """
         if not isinstance(session_id, str) or not session_id:
             raise ValueError("session_id is required")
         sess = self._store.get_session(session_id)
@@ -500,8 +581,10 @@ class EventsService:
             starts_before=window_hi,
             limit=500,
         )
-        best: tuple[float, Event] | None = None
+        best: tuple[tuple[float, float], Event, float] | None = None
         for ev in candidates:
+            if ev.all_day:
+                continue
             conf = suggest_match_confidence(
                 sess.started_at,
                 ev.starts_at,
@@ -509,9 +592,10 @@ class EventsService:
             )
             if conf is None:
                 continue
-            if best is None or conf > best[0]:
-                best = (conf, ev)
-        return best[1] if best else None
+            key = (_length_seconds(ev), -conf)
+            if best is None or key < best[0]:
+                best = (key, ev, conf)
+        return (best[1], best[2]) if best else None
 
     def match_session(
         self,
@@ -519,9 +603,10 @@ class EventsService:
         session_id: str,
         confidence: float,
     ) -> Event:
-        """Mark ``event_id`` as the match for ``session_id`` with the
-        given confidence. Any other event that was pointing at the
-        same session is cleared, enforcing one-event-per-session.
+        """Mark ``session_id`` as recorded during ``event_id`` with the
+        given confidence. A recording belongs to one event (an earlier
+        match is undone); an event can have several recordings, and
+        shows its first.
 
         Raises :class:`KeyError` if the event or session doesn't exist.
         """
@@ -537,12 +622,11 @@ class EventsService:
             raise KeyError(event_id)
         if self._store.get_session(session_id) is None:
             raise KeyError(session_id)
-        self._store.clear_event_match_for_session(session_id)
-        return self._store.update_event(
-            event_id,
-            matched_session_id=session_id,
-            match_confidence=float(confidence),
-        )
+        sess = self._store.get_session(session_id)
+        if sess is not None and sess.event_id != event_id:
+            self._store.clear_event_match_for_session(session_id)
+        self._store.link_session_to_event(session_id, event_id, float(confidence))
+        return self._store.get_event(event_id)  # type: ignore[return-value]
 
     # -- .ics import -----------------------------------------------------
 

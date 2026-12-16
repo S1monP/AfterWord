@@ -19,7 +19,7 @@ class NotesServiceTests(LRTestCase):
     def _service(self):
         return self.app.config["AFTERWORD_NOTES_SERVICE"]
 
-    def test_create_persists_and_renders(self):
+    def test_create_persists(self):
         svc = self._service()
         note = svc.create(
             title="First note",
@@ -28,9 +28,7 @@ class NotesServiceTests(LRTestCase):
         self.assertEqual(note.title, "First note")
         self.assertEqual(note.source, "manual")
         self.assertFalse(note.pinned)
-        self.assertIsNotNone(note.body_html)
-        self.assertIn("<h1>", note.body_html)
-        self.assertIn("<strong>bold</strong>", note.body_html)
+        self.assertEqual(note.body_md, "# Heading\n\nA paragraph with **bold**.")
         again = svc.get(note.id)
         self.assertIsNotNone(again)
         self.assertEqual(again.title, "First note")
@@ -69,16 +67,12 @@ class NotesServiceTests(LRTestCase):
         updated = svc.update(note.id, title="B")
         self.assertEqual(updated.title, "B")
         self.assertEqual(updated.body_md, "A body")
-        self.assertEqual(updated.body_html, note.body_html)
 
-    def test_update_body_rerenders_html(self):
+    def test_update_body(self):
         svc = self._service()
         note = svc.create(title="A", body_md="# old")
-        old_html = note.body_html
         updated = svc.update(note.id, body_md="# new")
         self.assertEqual(updated.body_md, "# new")
-        self.assertNotEqual(updated.body_html, old_html)
-        self.assertIn(">new</h1>", updated.body_html or "")
 
     def test_update_pinned_flag(self):
         svc = self._service()
@@ -162,31 +156,6 @@ class NotesServiceTests(LRTestCase):
         _notes, total = svc.list(search="   ")
         self.assertEqual(total, 1)
 
-    def test_render_html_escapes_script_tags(self):
-        from services.notes import render_html
-
-        out = render_html("Hello <script>alert(1)</script> world")
-        self.assertNotIn("<script>", out)
-        self.assertIn("&lt;script&gt;", out)
-
-    def test_render_html_supports_standard_markdown(self):
-        from services.notes import render_html
-
-        cases = [
-            ("# Title", "<h1>"),
-            ("## Sub", "<h2>"),
-            ("**bold**", "<strong>"),
-            ("*italic*", "<em>"),
-            ("[link](http://x)", "<a href="),
-            ("- a\n- b", "<ul>"),
-            ("1. a\n2. b", "<ol>"),
-            ("`code`", "<code>"),
-            ("> quote", "<blockquote>"),
-        ]
-        for src, expected in cases:
-            out = render_html(src)
-            self.assertIn(expected, out, f"failed for {src!r}: {out!r}")
-
 
 # ---------------------------------------------------------------------------
 # API-level tests
@@ -209,7 +178,9 @@ class NotesAPITests(LRTestCase):
         body = resp.get_json()
         self.assertIn("note", body)
         self.assertEqual(body["note"]["title"], "Hello")
-        self.assertIn("<strong>hi</strong>", body["note"]["body_html"])
+        self.assertEqual(body["note"]["body_md"], "**hi**")
+        # The browser renders the Markdown; the server sends no HTML.
+        self.assertNotIn("body_html", body["note"])
 
     def test_create_validates_title(self):
         resp = self._create(title="", body_md="x")
@@ -267,19 +238,6 @@ class NotesAPITests(LRTestCase):
         self.assertEqual(resp.status_code, 200)
         self.assertEqual(resp.get_json()["note"]["title"], "B")
         self.assertEqual(resp.get_json()["note"]["body_md"], "x")
-
-    def test_update_rerenders_html_on_body_change(self):
-        create = self._create(title="A", body_md="# old").get_json()
-        old_html = create["note"]["body_html"]
-        resp = self.client.patch(
-            f"/api/v1/notes/{create['note']['id']}",
-            data=json.dumps({"body_md": "# new"}),
-            content_type="application/json",
-        )
-        self.assertEqual(resp.status_code, 200)
-        new_html = resp.get_json()["note"]["body_html"]
-        self.assertNotEqual(old_html, new_html)
-        self.assertIn(">new</h1>", new_html)
 
     def test_update_missing_returns_404(self):
         resp = self.client.patch(
@@ -381,3 +339,51 @@ class NotesWebUITests(LRTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoteSourceTests(LRTestCase):
+    def test_a_note_from_the_api_is_always_the_users_own(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        store.upsert_session(
+            "ab12_memo",
+            title="x",
+            expected_count=1,
+            sample_rate=22050,
+            channels=1,
+            bits_per_sample=16,
+            started_at="2026-01-15T10:00:00Z",
+        )
+        r = self.client.post(
+            "/api/v1/notes",
+            json={"title": "n", "source": "voice_memo", "source_ref": "ab12_memo"},
+        )
+        self.assertEqual(r.status_code, 201)
+        note = r.get_json()["note"]
+        self.assertEqual(note["source"], "manual")
+        # Deleting it therefore never deletes the recording.
+        self.client.delete(f"/api/v1/notes/{note['id']}")
+        self.assertIsNotNone(store.get_session("ab12_memo"))
+
+    def test_a_memo_note_cannot_be_deleted_while_its_recording_is_processed(self):
+        from web.pipeline import _PIPELINES_IN_FLIGHT
+
+        store = self.app.config["AFTERWORD_STORAGE"]
+        store.upsert_session(
+            "ab12_busy",
+            title="x",
+            expected_count=1,
+            sample_rate=22050,
+            channels=1,
+            bits_per_sample=16,
+            started_at="2026-01-15T10:00:00Z",
+        )
+        note = self.app.config["AFTERWORD_NOTES_SERVICE"].create(
+            title="memo", source="voice_memo", source_ref="ab12_busy"
+        )
+        _PIPELINES_IN_FLIGHT.add("ab12_busy")
+        try:
+            r = self.client.delete(f"/api/v1/notes/{note.id}")
+        finally:
+            _PIPELINES_IN_FLIGHT.discard("ab12_busy")
+        self.assertEqual(r.status_code, 409)
+        self.assertIsNotNone(store.get_session("ab12_busy"))

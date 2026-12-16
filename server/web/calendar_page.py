@@ -12,8 +12,8 @@ import math
 from typing import Any
 
 import timeutil
-from web.common import current_app_tasks_service
-from web.home import _Ctx, _events_between
+from web.common import all_pages, current_app_tasks_service
+from web.home import _Ctx, _events_between, _timed
 
 HOURS = (8, 21)  # the time grid, widened to fit events
 SHOWN_PER_DAY = 3  # month cells: events shown before "+ N more"
@@ -25,8 +25,13 @@ LONG_STATUS = {
 
 
 def _deadlines_between(ctx: _Ctx, first: _dt.date, days: int) -> list[dict[str, Any]]:
-    tasks, _ = current_app_tasks_service().list(kind="deadline", limit=1000)
     last = first + _dt.timedelta(days=days)
+    tasks = all_pages(
+        current_app_tasks_service().list,
+        kind="deadline",
+        due_after=timeutil.local_midnight_utc(first),
+        due_before=timeutil.local_midnight_utc(last),
+    )
     out = []
     for t in tasks:
         if t.status == "cancelled":
@@ -55,7 +60,7 @@ def _plural(n: int, word: str) -> str:
 def _timeline(events: list[dict[str, Any]], start_h: int, end_h: int) -> list[dict[str, Any]]:
     span = (end_h - start_h) * 60
     out = []
-    for e in events:
+    for e in _timed(events):
         e = dict(e)
         e["top"] = (e["start_min"] - start_h * 60) / span * 100
         e["height"] = max(e["end_min"] - e["start_min"], 20) / span * 100
@@ -64,6 +69,7 @@ def _timeline(events: list[dict[str, Any]], start_h: int, end_h: int) -> list[di
 
 
 def _hours_for(events: list[dict[str, Any]]) -> tuple[int, int]:
+    events = _timed(events)
     start_h = min([HOURS[0]] + [e["start_min"] // 60 for e in events])
     end_h = max([HOURS[1]] + [math.ceil(e["end_min"] / 60) for e in events])
     return start_h, min(end_h, 24)

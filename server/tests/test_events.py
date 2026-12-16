@@ -418,6 +418,9 @@ class ImportIcsTests(LRTestCase):
         # ends_at to 23:59 of that day so it sorts after the noon start.
         self.assertEqual(ev_allday.ends_at, "2027-03-16T23:59:59Z")
         self.assertEqual(ev_allday.description, "Weekly sync")
+        # ...and flagged, so it is never matched to a recording.
+        self.assertTrue(ev_allday.all_day)
+        self.assertFalse(next(e for e in evs if e.title == "Calc II Lecture").all_day)
 
     def test_import_ics_empty_bytes_returns_zero(self):
         self.assertEqual(self._service().import_ics(b""), 0)
@@ -545,3 +548,52 @@ from services.events import (  # noqa: E402
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EventRulesTests(LRTestCase):
+    def setUp(self):
+        super().setUp()
+        self.store = self.app.config["AFTERWORD_STORAGE"]
+
+    def _feed_event(self):
+        return self.store.create_event(
+            "fe1",
+            title="From the feed",
+            kind="lecture",
+            starts_at="2027-03-15T10:00:00Z",
+            ends_at="2027-03-15T11:00:00Z",
+            source="subscription",
+            source_ref="k1",
+            subscription_id="sub1",
+        )
+
+    def test_the_api_cannot_change_what_a_subscribed_calendar_owns(self):
+        self._feed_event()
+        for field, value in (("title", "Renamed"), ("starts_at", "2027-03-16T10:00:00Z")):
+            with self.subTest(field=field):
+                r = self.client.patch("/api/v1/events/fe1", json={field: value})
+                self.assertEqual(r.status_code, 400)
+        r = self.client.patch("/api/v1/events/fe1", json={"kind": "meeting"})
+        self.assertEqual((r.status_code, r.get_json()["event"]["kind"]), (200, "meeting"))
+        self.assertEqual(self.store.get_event("fe1").title, "From the feed")
+
+    def test_a_new_start_cannot_pass_the_end(self):
+        ev = self.app.config["AFTERWORD_EVENTS_SERVICE"].create(
+            title="Mine",
+            kind="meeting",
+            starts_at="2027-03-15T10:00:00Z",
+            ends_at="2027-03-15T11:00:00Z",
+        )
+        r = self.client.patch(f"/api/v1/events/{ev.id}", json={"starts_at": "2027-03-15T12:00:00Z"})
+        self.assertEqual(r.status_code, 400)
+
+    def test_an_ics_file_over_10_mb_is_refused(self):
+        import io
+
+        big = b"BEGIN:VCALENDAR\r\n" + b"X" * (10 * 1024 * 1024)
+        r = self.client.post(
+            "/api/v1/events/import",
+            data={"file": (io.BytesIO(big), "big.ics")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(r.status_code, 413)

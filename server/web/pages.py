@@ -220,6 +220,11 @@ def _event_form(mode: str, event: Any, starts: str, ends: str, error: str = "") 
         event=event,
         error=error,
         feed=feed,
+        series_later=(
+            current_app_events_service().series_count(event) - 1
+            if event is not None and event.series_id
+            else 0
+        ),
         starts_at_default=starts,
         ends_at_default=ends,
         back_url=back,
@@ -298,7 +303,11 @@ def update_event_action(event_id: str) -> Any:
         # The calendar it comes from owns the rest (the form shows them locked).
         payload = {"kind": payload["kind"], "course_id": payload["course_id"]}
     try:
-        ev = current_app_events_service().update(event_id, **payload)
+        if request.form.get("apply_series") and existing is not None and existing.series_id:
+            current_app_events_service().update_series(event_id, **payload)
+            ev = current_app_events_service().get(event_id)
+        else:
+            ev = current_app_events_service().update(event_id, **payload)
     except KeyError:
         abort(404)
     except ValueError as exc:
@@ -316,7 +325,11 @@ def update_event_action(event_id: str) -> Any:
 @bp.post("/events/<event_id>/delete")
 def delete_event_action(event_id: str) -> Any:
     ev = current_app_events_service().get(event_id)
-    if ev is None or not current_app_events_service().delete(event_id):
+    if ev is None:
+        abort(404)
+    if request.form.get("series") and ev.series_id:
+        current_app_events_service().delete_series(event_id)
+    elif not current_app_events_service().delete(event_id):
         abort(404)
     return _back_to_day(ev.starts_at)
 

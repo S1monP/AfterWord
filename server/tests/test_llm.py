@@ -26,7 +26,6 @@ from services.llm import (
     LLMHTTPError,
     TextProvider,
     TranscriptionProvider,
-    _build_multipart_body,
     _parse_classify_response,
 )
 from tests.conftest import skip_without_ffmpeg
@@ -102,44 +101,6 @@ def _write_real_wav(path_dir, name="real.wav", rate=10, channels=1, bits=16, dat
     p = path_dir / name
     p.write_bytes(header + data[:usable])
     return p
-
-
-# --- Multipart builder ------------------------------------------------------
-
-
-class MultipartBuilderTests(unittest.TestCase):
-    def test_builds_body_with_file_and_fields(self):
-        body = _build_multipart_body(
-            file_field="file",
-            filename="x.wav",
-            content=b"AAAA",
-            content_type="audio/wav",
-            fields={"model": "openai/whisper-large-v3"},
-            boundary="BOUND",
-        )
-        text = body.decode("ascii")
-        # Field part.
-        self.assertIn('name="model"', text)
-        self.assertIn("openai/whisper-large-v3", text)
-        # File part with the right headers.
-        self.assertIn('name="file"', text)
-        self.assertIn('filename="x.wav"', text)
-        self.assertIn("Content-Type: audio/wav", text)
-        # File payload is present.
-        self.assertIn("AAAA", text)
-        # Boundary terminator.
-        self.assertTrue(text.rstrip().endswith("--BOUND--"))
-
-    def test_body_is_bytes(self):
-        b = _build_multipart_body(
-            "f",
-            "x",
-            b"x",
-            "text/plain",
-            {},
-            "B",
-        )
-        self.assertIsInstance(b, bytes)
 
 
 # --- Transcription provider ----------------------------------------------------
@@ -555,7 +516,21 @@ class TranscriptionProviderTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             text = p.transcribe(_write_wav(Path(d)))
-        self.assertEqual(text, "Hello there.\nGeneral Kanobi!")
+        # No speakers, but the times stay (click-to-seek, search).
+        self.assertEqual(text, "[00:00] Hello there.\n[00:01] General Kanobi!")
+
+    def test_segments_without_a_start_have_no_marker(self):
+        text = llm._segments_to_transcript(
+            [{"text": "no time"}, {"start": 75, "text": "a time"}], annotate_speakers=True
+        )
+        self.assertEqual(text, "no time\n[01:15] a time")
+
+    def test_a_non_numeric_speaker_is_used_as_given(self):
+        text = llm._segments_to_transcript(
+            [{"start": 1, "text": "hi", "speaker": "A"}, {"start": 2, "text": "yo"}],
+            annotate_speakers=True,
+        )
+        self.assertEqual(text, "[00:01] A: hi\n[00:02] Speaker: yo")
 
     def test_transcribe_speaker_annotation_disabled(self):
         body = json.dumps(
@@ -575,7 +550,7 @@ class TranscriptionProviderTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as d:
             text = p.transcribe(_write_wav(Path(d)))
-        self.assertEqual(text, "Hello there.")
+        self.assertEqual(text, "[00:00] Hello there.")
 
     def test_transcribe_empty_segments_falls_back_to_text(self):
         body = json.dumps(
@@ -1089,7 +1064,7 @@ class TextProviderTests(unittest.TestCase):
         with self.assertRaises(LLMError):
             p.extract("x", kind="alien")
 
-    def test_extract_raises_on_item_missing_keys(self):
+    def test_extract_skips_malformed_items(self):
         body = json.dumps(
             {
                 "choices": [
@@ -1097,7 +1072,11 @@ class TextProviderTests(unittest.TestCase):
                         "message": {
                             "content": json.dumps(
                                 {
-                                    "items": [{"type": "x"}],  # no 'text'
+                                    "items": [
+                                        {"type": "x"},  # no 'text'
+                                        "not an object",
+                                        {"type": "action_item", "text": "Read ch. 4"},
+                                    ],
                                 }
                             ),
                         },
@@ -1106,8 +1085,9 @@ class TextProviderTests(unittest.TestCase):
             }
         ).encode("utf-8")
         p = TextProvider("k", http_transport=_fake(200, body))
-        with self.assertRaises(LLMError):
-            p.extract("x", kind="lecture")
+        self.assertEqual(
+            p.extract("x", kind="lecture"), [{"type": "action_item", "text": "Read ch. 4"}]
+        )
 
     def test_extract_raises_on_http_error(self):
         p = TextProvider("k", http_transport=_fake(500, b"boom"))
@@ -1253,14 +1233,128 @@ class DefaultProvidersTests(unittest.TestCase):
         p.classify("x")
         self.assertEqual(capture["url"], llm.OPENROUTER_CHAT_URL)
 
-    def test_get_provider_default(self):
-        llm.default_providers(
-            transcription_key="",
-            text_key="",
-        )
-        p = llm.get_provider("transcript")
-        self.assertEqual(p.name, "noop")
-
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _sequence(*answers):
+    """A transport that gives ``answers`` in turn: a (status, body)
+    tuple, or an exception to raise. Records how many calls came."""
+    calls = []
+
+    def transport(url, *, data=None, headers=None, timeout=60.0):
+        answer = answers[min(len(calls), len(answers) - 1)]
+        calls.append(url)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    transport.calls = calls
+    return transport
+
+
+_CHAT_OK = json.dumps(
+    {"choices": [{"message": {"content": '{"kind": "lecture", "confidence": 0.9}'}}]}
+).encode("utf-8")
+
+
+class RetryTests(unittest.TestCase):
+    def test_a_rate_limit_is_retried_then_succeeds(self):
+        http = _sequence((429, b"slow down"), (503, b"busy"), (200, _CHAT_OK))
+        result = TextProvider("k", http_transport=http).classify("hello")
+        self.assertEqual(result.kind, "lecture")
+        self.assertEqual(len(http.calls), 3)
+
+    def test_a_network_error_is_retried(self):
+        import urllib.error
+
+        http = _sequence(urllib.error.URLError("down"), (200, _CHAT_OK))
+        self.assertEqual(TextProvider("k", http_transport=http).classify("x").kind, "lecture")
+        self.assertEqual(len(http.calls), 2)
+
+    def test_it_gives_up_after_three_retries(self):
+        http = _sequence((503, b"down"))
+        with self.assertRaises(LLMHTTPError):
+            TextProvider("k", http_transport=http).classify("hello")
+        self.assertEqual(len(http.calls), 1 + len(llm.RETRY_DELAYS))
+
+    def test_a_client_error_is_not_retried(self):
+        http = _sequence((401, b"bad key"))
+        with self.assertRaises(LLMHTTPError):
+            TextProvider("k", http_transport=http).classify("hello")
+        self.assertEqual(len(http.calls), 1)
+
+    def test_transcription_retries_a_rate_limit_but_not_a_timeout(self):
+        import tempfile
+        from pathlib import Path
+
+        ok = json.dumps({"text": "hi"}).encode("utf-8")
+        http = _sequence((429, b"slow"), (200, ok))
+        with tempfile.TemporaryDirectory() as d:
+            text = TranscriptionProvider("k", http_transport=http).transcribe(_write_wav(Path(d)))
+        self.assertEqual((text, len(http.calls)), ("hi", 2))
+
+        http = _sequence(TimeoutError("read timed out"))
+        with tempfile.TemporaryDirectory() as d, self.assertRaises(TimeoutError):
+            TranscriptionProvider("k", http_transport=http).transcribe(_write_wav(Path(d)))
+        self.assertEqual(len(http.calls), 1)
+
+
+class LongTranscriptTests(unittest.TestCase):
+    """Parts of a long transcript that fail are counted: a few are
+    dropped, most failing fails the step."""
+
+    def _provider(self, failing_parts):
+        sent = []
+
+        def transport(url, *, data=None, headers=None, timeout=60.0):
+            body = json.loads(data)
+            sent.append(body)
+            user = body["messages"][1]["content"]
+            part = None
+            if user.startswith("This is part ") or "This is section " in user:
+                marker = "This is part " if user.startswith("This is part ") else "This is section "
+                part = int(user.split(marker, 1)[1].split(" ", 1)[0])
+            if part in failing_parts:
+                return 200, json.dumps({"choices": [{"message": {"content": "no json"}}]}).encode()
+            if "Combine them" in user:
+                content = {"text": "Whole.", "key_points": []}
+            elif "main language" in body["messages"][0]["content"]:
+                content = {"language": "English"}
+            elif part is not None and "section" in user:
+                content = {"items": [{"type": "action_item", "text": f"Item {part}"}]}
+            else:
+                content = {"heading": f"H{part}", "text": "Notes.", "key_points": []}
+            return 200, json.dumps(
+                {"choices": [{"message": {"content": json.dumps(content)}}]}
+            ).encode()
+
+        return TextProvider("k", http_transport=transport), sent
+
+    def test_one_failed_part_is_dropped(self):
+        p, _ = self._provider({2})
+        self.assertEqual(p.summarize("word " * 12_000, kind="lecture").text, "Whole.")
+        items = p.extract("word " * 12_000, kind="lecture")
+        self.assertNotIn("Item 2", [i["text"] for i in items])
+        self.assertIn("Item 1", [i["text"] for i in items])
+
+    def test_most_parts_failing_fails_the_step(self):
+        p, _ = self._provider({1, 2, 3, 4})
+        with self.assertRaises(LLMError):
+            p.summarize("word " * 12_000, kind="lecture")
+        with self.assertRaises(LLMError):
+            p.extract("word " * 12_000, kind="lecture")
+
+    def test_a_full_chunk_reaches_the_model_whole(self):
+        p, sent = self._provider(set())
+        p.extract("word " * 12_000, kind="lecture")  # full 12k-char chunks
+        parts = [
+            b["messages"][1]["content"]
+            for b in sent
+            if "This is section" in b["messages"][1]["content"]
+        ]
+        chunks = llm._chunk_text("word " * 12_000)
+        self.assertEqual(len(parts), len(chunks))
+        for prompt, chunk in zip(parts, chunks, strict=True):
+            self.assertTrue(prompt.endswith(chunk))

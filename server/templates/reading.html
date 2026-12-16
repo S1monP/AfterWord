@@ -111,11 +111,16 @@
           <div>
             <span class="notice__title">Processing failed</span>
             {{ reader.status_detail or "The AI could not finish this recording." }}
+            {% if reader.retry_at %}<span class="notice__more">It is tried again by itself at {{ reader.retry_at }}.</span>{% endif %}
           </div>
           <button type="button" class="btn" data-retry="{{ s.id }}">{{ icon("retry", 15) }}Retry</button>
         </div>
+      {% elif reader.waiting_for_key %}
+        <div class="notice reader__notice"><div><span class="notice__title">Waiting for an API key</span>No AI key is set, so this recording has not been processed yet. Set <code>AFTERWORD_TRANSCRIPTION_API_KEY</code> and <code>AFTERWORD_TEXT_API_KEY</code> and restart the server; it is processed then.</div></div>
       {% elif reader.no_speech %}
         <div class="notice reader__notice"><div><span class="notice__title">No speech detected</span>The recording seems to be silence, or too quiet to transcribe. Play it to check; if it's empty, delete it from the actions menu.</div></div>
+      {% elif reader.lost_seconds >= 0.5 %}
+        <div class="notice reader__notice"><div><span class="notice__title">Some audio is missing</span>The recorder lost about {{ reader.lost_seconds|round|int }} s of audio while recording, because its SD card fell behind. The rest is complete.</div></div>
       {% elif s.status == "receiving" %}
         <div class="notice reader__notice"><div><span class="notice__title">Still uploading</span>The device is sending this recording; it will be processed when it is complete.</div></div>
       {% endif %}
@@ -227,6 +232,11 @@
             <p class="muted">No transcript.</p>
           {% endif %}
         </section>
+      </div>
+    {% elif missing %}
+      <div class="empty reader__empty">
+        <span class="empty__title">That {{ noun }} is not here</span>
+        <p>It was deleted, moved to another page, or the link is wrong. Pick one from the list.</p>
       </div>
     {% else %}
       <div class="empty reader__empty">

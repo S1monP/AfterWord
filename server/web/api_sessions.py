@@ -4,6 +4,7 @@ pipeline retry, classification and web audio upload.
 
 from __future__ import annotations
 
+import datetime as _dt
 import logging
 import shutil
 from pathlib import Path
@@ -11,19 +12,16 @@ from typing import Any
 
 from flask import Blueprint, abort, current_app, jsonify, request, send_file
 
-import services
-import services.classification
 import storage
 import timeutil
 from services import processing, transcode
 from web.common import (
     _default_title_from_iso,
-    _file_mtime_iso,
     _normalise_title,
-    current_app_classification_service,
     current_app_storage,
     current_app_text_provider,
     current_app_transcript_provider,
+    json_object,
     recording_url,
 )
 from web.pipeline import (
@@ -31,6 +29,7 @@ from web.pipeline import (
     _PIPELINES_IN_FLIGHT,
     _RETRYABLE_STATUSES,
     _enqueue_pipeline,
+    reprocess,
     set_kind_by_hand,
 )
 
@@ -39,10 +38,30 @@ log = logging.getLogger(__name__)
 bp = Blueprint("sessions_api", __name__)
 
 
+def _upload_started_at(given: str | None, path: Path, cfg) -> str:
+    """When an uploaded recording was made: the date on the form (the
+    page fills it from the file's own date), else the file's
+    ``creation_time`` tag, else now. A date in the future is ignored."""
+    now = timeutil.local_now()
+    for candidate in (
+        given,
+        transcode.probe_creation_time(path, ffmpeg_path=cfg.ffmpeg_path),
+    ):
+        if not candidate or not str(candidate).strip():
+            continue
+        try:
+            when = timeutil.parse(str(candidate))
+        except ValueError:
+            continue
+        if when <= now + _dt.timedelta(minutes=5) and when.year >= 2000:
+            return timeutil.fmt(when)
+    return storage.now_iso()
+
+
 # --- API: sessions (create / list / get) ----------------------------
 @bp.post("/api/v1/sessions")
 def api_create_session() -> Any:
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     session_id = payload.get("id") or storage.new_session_id()
     if not storage.is_valid_session_id(session_id):
         return jsonify(
@@ -51,8 +70,15 @@ def api_create_session() -> Any:
                 "detail": "id must be 4-64 chars of [A-Za-z0-9_-]",
             }
         ), 400
+    if "expected_count" not in payload:
+        return jsonify(
+            {
+                "error": "invalid_payload",
+                "detail": "expected_count is required",
+            }
+        ), 400
     try:
-        expected_count = int(payload.get("expected_count", 0))
+        expected_count = int(payload.get("expected_count"))
         sample_rate = int(payload.get("sample_rate", 22050))
         channels = int(payload.get("channels", 1))
         bits_per_sample = int(payload.get("bits_per_sample", 32))
@@ -69,10 +95,18 @@ def api_create_session() -> Any:
                 "detail": "started_at must be ISO-8601",
             }
         ), 400
+    dropped = payload.get("dropped_frames", 0)
+    if isinstance(dropped, bool) or not isinstance(dropped, int) or dropped < 0:
+        return jsonify(
+            {"error": "invalid_payload", "detail": "dropped_frames must be a count"}
+        ), 400
     title = payload.get("title")
+    if title is not None and not isinstance(title, str):
+        return jsonify({"error": "invalid_payload", "detail": "title must be a string"}), 400
 
+    store = current_app_storage()
     try:
-        sess, created = current_app_storage().upsert_session(
+        sess, created = store.upsert_session(
             session_id,
             title=title,
             expected_count=expected_count,
@@ -84,9 +118,21 @@ def api_create_session() -> Any:
     except ValueError as exc:
         return jsonify({"error": "invalid_payload", "detail": str(exc)}), 400
 
+    if dropped and dropped != sess.dropped_frames:
+        store.set_dropped_frames(session_id, dropped)
+        sess = store.get_session(session_id)
+    # What the server has, so a device resuming an upload sends only
+    # the rest (it skips a chunk whose size matches). Only while the
+    # audio is not stitched: a stitched session is a finished upload, or
+    # a different recording that reused the id, and must get every
+    # chunk again to tell which (already_stored).
+    have = {}
+    if store.open_full_audio(session_id) is None:
+        have = {str(k): v for k, v in store.received_chunk_sizes(session_id).items()}
     return jsonify(
         {
             "created": created,
+            "chunks": have,
             "session": sess.to_api_dict(),
         }
     ), (201 if created else 200)
@@ -112,11 +158,20 @@ def api_put_chunk(session_id: str, chunk_index: int) -> Any:
     store = current_app_storage()
     if store.get_session(session_id) is None:
         return jsonify({"error": "not_found"}), 404
-    body = request.get_data(cache=False, as_text=False)
+    cap = storage.MAX_CHUNK_BYTES
+    if request.content_length is not None and request.content_length > cap:
+        return jsonify({"error": "chunk_too_large", "detail": f"max {cap} bytes"}), 413
+    body = request.stream.read(cap + 1)
+    if len(body) > cap:
+        return jsonify({"error": "chunk_too_large", "detail": f"max {cap} bytes"}), 413
     if not body:
         return jsonify({"error": "empty_body"}), 400
     try:
         size = store.write_chunk(session_id, chunk_index, body)
+    except storage.AlreadyStored as exc:
+        # The device treats this as a name clash: it renames the
+        # folder and uploads it as a new recording.
+        return jsonify({"error": "already_stored", "detail": str(exc)}), 409
     except (ValueError, RuntimeError) as exc:
         return jsonify({"error": "rejected", "detail": str(exc)}), 409
     return jsonify(
@@ -183,7 +238,13 @@ def api_finish_session(session_id: str) -> Any:
         # Deterministic mode (used by tests): run inline so the
         # response reflects the final status.
         try:
-            processing.run_post_finish_pipeline(store, session_id)
+            processing.run_post_finish_pipeline(
+                store,
+                session_id,
+                transcript_provider=current_app_transcript_provider(),
+                classifier=current_app_text_provider(),
+                llm_provider=current_app_text_provider(),
+            )
         except Exception:  # pragma: no cover
             log.exception("post-finish pipeline failed for %s", session_id)
     sess = store.get_session(session_id)
@@ -199,28 +260,22 @@ def api_finish_session(session_id: str) -> Any:
 # --- API: re-run transcription pipeline (manual retry) -------------
 @bp.post("/api/v1/sessions/<session_id>/transcribe")
 def api_transcribe_session(session_id: str) -> Any:
-    """Re-run the post-finish pipeline for ``session_id``.
+    """Process a recording again (the Retry button, and "Process again
+    from scratch" in the actions menu).
 
-    Useful when the auto-pipeline failed (network blip, no
-    API key at the time, a server restart mid-pipeline, etc.)
-    and the user wants to retry without re-uploading the audio.
+    Body (optional): ``{"from_scratch": true}``. By default the run
+    resumes from what is stored, so a stored transcript is not paid
+    for twice; from scratch it is made again, and a kind the AI
+    guessed is guessed again (one set by hand or by the calendar
+    stays). See :func:`web.pipeline.reprocess`.
 
-    Behaviour:
-
-    * The session must be in a post-finish status: ``ready``,
-      ``transcribing``, ``transcribed``, ``classifying``,
-      ``summarising``, ``extracting``, ``done`` or ``failed``.
-      Intermediate states stranded by a server restart
-      mid-pipeline are reset to ``ready`` here — that is the
-      recovery path for that situation.
-    * The full pipeline (transcribe → classify → summarise →
-      extract) runs again and overwrites any prior transcript
-      artifact and kind.
-    * Returns ``409`` if another pipeline is already running
-      for this session in this process.
-
-    Returns ``200`` with ``{"ok": true/false, "session": ...}``.
-    Returns ``404`` if the session is unknown.
+    * ``202 {"ok": true, "reason": "queued"}``: queued on the worker;
+      the page polls the session's status.
+    * ``200`` with the pipeline's result when pipelines run inline
+      (``AFTERWORD_PIPELINE_BACKGROUND`` off, as in tests).
+    * ``409`` while the audio is still arriving, or when a run for
+      this recording is already queued or running.
+    * ``404`` if the session is unknown.
     """
     store = current_app_storage()
     sess = store.get_session(session_id)
@@ -239,70 +294,35 @@ def api_transcribe_session(session_id: str) -> Any:
                 "session": sess.to_api_dict(),
             }
         ), 409
-    # Prevent a background upload run and this retry from both
-    # driving the same session concurrently.
-    with _PIPELINE_LOCK:
-        if session_id in _PIPELINES_IN_FLIGHT:
-            return jsonify(
-                {
-                    "ok": False,
-                    "reason": "pipeline_running",
-                    "detail": (
-                        "an AI pipeline is already running for this "
-                        "session; reload the page in a few seconds"
-                    ),
-                    "session": sess.to_api_dict(),
-                }
-            ), 409
-        _PIPELINES_IN_FLIGHT.add(session_id)
+    from_scratch = json_object().get("from_scratch") is True
     try:
-        # Allow the retry to clobber an existing transcript /
-        # kind, and recover statuses stranded by a server
-        # restart mid-pipeline: move any post-finish status
-        # back to 'ready' so the pipeline's transition guard
-        # lets it run. All of these transitions are legal.
-        if sess.status != storage.STATUS_READY:
-            try:
-                store.set_status(
-                    session_id,
-                    storage.STATUS_READY,
-                    status_detail=None,
-                )
-            except ValueError as exc:
-                return jsonify(
-                    {
-                        "ok": False,
-                        "reason": "illegal_transition",
-                        "detail": str(exc),
-                        "session": (store.get_session(session_id).to_api_dict()),
-                    }
-                ), 409
-        # Run the pipeline synchronously. Uses the env-var-driven
-        # providers unless the test harness replaced them via
-        # ``app.config['AFTERWORD_LLM_PROVIDERS']``.
-        result = processing.run_post_finish_pipeline(
-            store,
-            session_id,
-            transcript_provider=current_app_transcript_provider(),
-            classifier=current_app_text_provider(),
-            llm_provider=current_app_text_provider(),
-        )
-    finally:
-        with _PIPELINE_LOCK:
-            _PIPELINES_IN_FLIGHT.discard(session_id)
+        result = reprocess(current_app._get_current_object(), session_id, from_scratch=from_scratch)
+    except ValueError as exc:
+        return jsonify(
+            {
+                "ok": False,
+                "reason": "illegal_transition",
+                "detail": str(exc),
+                "session": store.get_session(session_id).to_api_dict(),
+            }
+        ), 409
     sess = store.get_session(session_id)
-    # ``None`` means the session wasn't 'ready' (e.g. it's
-    # still 'receiving'). Surface that as a 409 so the UI can
-    # explain.
     if result is None:
         return jsonify(
             {
                 "ok": False,
-                "reason": "not_ready",
-                "status": sess.status if sess else None,
+                "reason": "pipeline_running",
+                "detail": (
+                    "an AI pipeline is already running for this "
+                    "session; reload the page in a few seconds"
+                ),
                 "session": sess.to_api_dict() if sess else None,
             }
         ), 409
+    if result.get("queued"):
+        return jsonify(
+            {"ok": True, "reason": "queued", "session": sess.to_api_dict() if sess else None}
+        ), 202
     return jsonify(
         {
             "ok": bool(result.get("ok")),
@@ -313,7 +333,6 @@ def api_transcribe_session(session_id: str) -> Any:
     )
 
 
-# --- API: audio serving ---------------------------------------------
 @bp.get("/api/v1/sessions/<session_id>/audio")
 def api_get_audio(session_id: str) -> Any:
     store = current_app_storage()
@@ -367,13 +386,15 @@ def api_decide_proposal(session_id: str, index: int) -> Any:
     re-processed)."""
     from services import filing
 
-    action = (request.get_json(silent=True) or {}).get("action")
+    action = json_object().get("action")
     if action not in ("add", "dismiss"):
         return jsonify({"error": "invalid_payload", "detail": "action: add or dismiss"}), 400
     try:
         result = filing.decide(current_app_storage(), session_id, index, action)
     except KeyError:
         return jsonify({"error": "not_found"}), 404
+    except ValueError as exc:  # the item's date or text is not usable
+        return jsonify({"error": "invalid_item", "detail": str(exc)}), 400
     return jsonify({"ok": True, "result": result})
 
 
@@ -391,7 +412,7 @@ def api_set_kind(session_id: str) -> Any:
     store = current_app_storage()
     if store.get_session(session_id) is None:
         return jsonify({"error": "not_found"}), 404
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     if "kind" not in payload:
         return jsonify(
             {
@@ -400,7 +421,16 @@ def api_set_kind(session_id: str) -> Any:
             }
         ), 400
     kind = payload["kind"]
-    if kind is not None and kind not in storage.Storage.RECORDING_KINDS:
+    confidence = payload.get("confidence")
+    if confidence is not None and (
+        isinstance(confidence, bool) or not isinstance(confidence, (int, float))
+    ):
+        return jsonify(
+            {"error": "invalid_payload", "detail": "confidence must be a number from 0 to 1"}
+        ), 400
+    if kind is not None and (
+        not isinstance(kind, str) or kind not in storage.Storage.RECORDING_KINDS
+    ):
         return jsonify(
             {
                 "error": "invalid_kind",
@@ -414,60 +444,11 @@ def api_set_kind(session_id: str) -> Any:
             current_app._get_current_object(),
             session_id,
             kind,
-            confidence=payload.get("confidence"),
+            confidence=confidence,
         )
     except ValueError as exc:
         return jsonify({"error": "invalid_payload", "detail": str(exc)}), 400
     return jsonify({"session": sess.to_api_dict()})
-
-
-@bp.post("/api/v1/sessions/<session_id>/classify")
-def api_classify_session(session_id: str) -> Any:
-    """LLM classify a single session.
-
-    Looks up the session's most recent ``transcript`` artifact
-    and asks the configured text model (via OpenRouter when
-    ``AFTERWORD_TEXT_API_KEY`` is set, no-op otherwise) for a
-    kind + confidence. On success the kind is persisted on
-    the session.
-
-    Returns one of:
-
-    * ``200`` ``{"kind": "lecture", "confidence": 0.9,
-      "reason": "classified"}`` on success.
-    * ``200`` ``{"kind": null, "confidence": null,
-      "reason": "llm_not_implemented"}`` if the session has
-      no transcript yet (so the LLM can't classify) or the
-      provider is the no-op.
-    * ``404`` if the session is unknown.
-    """
-    if current_app_storage().get_session(session_id) is None:
-        return jsonify({"error": "not_found"}), 404
-    outcome = current_app_classification_service().classify_session(
-        session_id,
-        classifier=current_app_text_provider(),
-    )
-    if outcome is None:
-        return jsonify(
-            {
-                "kind": None,
-                "confidence": None,
-                "reason": services.classification.LLM_NOT_IMPLEMENTED,
-            }
-        )
-    kind, confidence = outcome
-    sess = current_app_storage().set_kind(
-        session_id,
-        kind,
-        confidence=confidence,
-    )
-    return jsonify(
-        {
-            "kind": sess.kind,
-            "confidence": sess.kind_confidence,
-            "reason": "classified",
-        }
-    )
 
 
 @bp.post("/api/v1/sessions/<session_id>/title")
@@ -477,7 +458,7 @@ def api_set_title(session_id: str) -> Any:
     store = current_app_storage()
     if store.get_session(session_id) is None:
         return jsonify({"error": "not_found"}), 404
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     try:
         sess = store.set_session_title(
             session_id,
@@ -498,7 +479,7 @@ def api_assign_course(session_id: str) -> Any:
     store = current_app_storage()
     if store.get_session(session_id) is None:
         return jsonify({"error": "not_found"}), 404
-    payload = request.get_json(silent=True) or {}
+    payload = json_object()
     if "course_id" not in payload:
         return jsonify(
             {
@@ -507,6 +488,10 @@ def api_assign_course(session_id: str) -> Any:
             }
         ), 400
     course_id = payload["course_id"]
+    if course_id is not None and not isinstance(course_id, str):
+        return jsonify(
+            {"error": "invalid_payload", "detail": "course_id must be a string or null"}
+        ), 400
     try:
         sess = store.set_session_course(session_id, course_id)
     except ValueError as exc:
@@ -542,17 +527,6 @@ def api_upload_audio() -> Any:
         ), 400
 
     upload = request.files["file"]
-    raw = upload.read()
-    if not raw:
-        return jsonify({"error": "empty_file"}), 400
-    if len(raw) > cfg.max_upload_bytes:
-        return jsonify(
-            {
-                "error": "file_too_large",
-                "detail": (f"file is {len(raw)} bytes; max is {cfg.max_upload_bytes}"),
-            }
-        ), 413
-
     # Title: empty/whitespace -> default; explicit bad -> 400.
     title_input = request.form.get("title")
     if title_input is not None and title_input.strip() != "":
@@ -578,11 +552,24 @@ def api_upload_audio() -> Any:
     inbox_token = storage.new_session_id()
     inbox_path = cfg.inbox_dir / f"{inbox_token}{suffix}"
     try:
-        inbox_path.write_bytes(raw)
+        # Streamed to disk: a long recording is never held in memory.
+        upload.save(inbox_path)
+        size = inbox_path.stat().st_size
     except OSError as exc:
+        inbox_path.unlink(missing_ok=True)
         return jsonify({"error": "io_error", "detail": str(exc)}), 500
+    if not size or size > cfg.max_upload_bytes:
+        inbox_path.unlink(missing_ok=True)
+        if not size:
+            return jsonify({"error": "empty_file"}), 400
+        return jsonify(
+            {
+                "error": "file_too_large",
+                "detail": f"file is {size} bytes; max is {cfg.max_upload_bytes}",
+            }
+        ), 413
 
-    started_at = _file_mtime_iso(inbox_path) or storage.now_iso()
+    started_at = _upload_started_at(request.form.get("started_at"), inbox_path, cfg)
     if title is None:
         title = _default_title_from_iso(started_at)
 
@@ -613,7 +600,6 @@ def api_upload_audio() -> Any:
                 ffmpeg_path=cfg.ffmpeg_path,
             )
 
-        aac_bytes = aac_path.read_bytes()
         if transcode.sniff_format(aac_path).kind != "aac":
             return jsonify(
                 {
@@ -625,7 +611,7 @@ def api_upload_audio() -> Any:
         sess = store.ingest_single_audio(
             session_id=inbox_token,
             title=title,
-            audio_bytes=aac_bytes,
+            audio_bytes=aac_path,
             started_at=started_at,
         )
         if title_input is not None and title_input.strip():

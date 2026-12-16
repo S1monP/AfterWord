@@ -56,6 +56,7 @@ static volatile bool      s_error;
 // Stats (capture side).  The backlog is counted in items: the ring's free
 // size is capped at half the buffer, so it cannot show how full it got.
 static volatile uint32_t  s_overruns;
+static volatile uint32_t  s_session_dropped;   // frames lost in this session
 static volatile UBaseType_t s_ring_peak_items;
 
 // =============================================================================
@@ -94,6 +95,7 @@ static void capture_task(void *arg) {
         }
         if (xRingbufferSend(s_ring, &item, sizeof(item), 0) != pdTRUE) {
             s_overruns++;               // writer fell > ~11 s behind: frame lost
+            s_session_dropped++;
         }
         UBaseType_t waiting = 0;
         vRingbufferGetInfo(s_ring, NULL, NULL, NULL, NULL, &waiting);
@@ -367,6 +369,7 @@ static void send_cmd(item_type_t type, const char *folder) {
 void audio_start(const char *folder) {
     xEventGroupClearBits(s_ev, EV_STOPPED);
     s_error = false;
+    s_session_dropped = 0;
     send_cmd(IT_START, folder);
 }
 
@@ -383,3 +386,4 @@ void audio_stop(void) {
 }
 
 bool audio_has_error(void) { return s_error; }
+uint32_t audio_dropped_frames(void) { return s_session_dropped; }

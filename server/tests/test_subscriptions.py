@@ -398,3 +398,101 @@ class ParseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SyncKeepsHistoryTests(_Base):
+    """A sync never takes away an event that happened or that has a
+    recording, and applies all of its changes or none."""
+
+    def _recording(self, sid, event):
+        self.store.upsert_session(
+            sid,
+            title="x",
+            expected_count=1,
+            sample_rate=22050,
+            channels=1,
+            bits_per_sample=16,
+            started_at=event.starts_at,
+        )
+        self.app.config["AFTERWORD_EVENTS_SERVICE"].match_session(event.id, sid, 0.9)
+
+    def test_a_past_event_that_leaves_the_feed_stays(self):
+        self.feed = calendar(vevent("old", "Last week's lecture", -3), vevent("a", "Next", 1))
+        sub, _ = self.svc.add(URL)
+        self.feed = calendar(vevent("a", "Next", 1))  # a feed listing upcoming events only
+        self.assertEqual(self.svc.sync(sub.id).removed, 0)
+        self.assertIn("Last week's lecture", self.titles())
+
+    def test_an_upcoming_event_with_a_recording_stays(self):
+        sub, _ = self.svc.add(URL)
+        lecture = next(e for e in self.events() if e.source_ref == "a")
+        self._recording("ab12_rec1", lecture)
+        self.feed = calendar(vevent("b", "PHY202 Optics Lab 2", 2, 14))
+        self.assertEqual(self.svc.sync(sub.id).removed, 0)
+        self.assertIsNotNone(self.store.get_event(lecture.id))
+
+    def test_an_empty_feed_takes_nothing_away(self):
+        sub, _ = self.svc.add(URL)
+        self.feed = calendar()
+        self.assertEqual(self.svc.sync(sub.id).removed, 0)
+        self.assertEqual(len(self.events()), 2)
+
+    def test_two_recordings_in_one_event_both_keep_it(self):
+        self.svc.add(URL)
+        lecture = next(e for e in self.events() if e.source_ref == "a")
+        self._recording("ab12_first", lecture)
+        self._recording("ab12_second", lecture)
+        for sid in ("ab12_first", "ab12_second"):
+            self.assertEqual(self.store.event_for_session(sid).id, lecture.id)
+        self.assertEqual(self.store.get_event(lecture.id).matched_session_id, "ab12_first")
+        self.store.delete_session("ab12_first")
+        self.assertEqual(self.store.get_event(lecture.id).matched_session_id, "ab12_second")
+
+    def test_a_sync_that_fails_part_way_changes_nothing(self):
+        sub, _ = self.svc.add(URL)
+        before = self.titles()
+        self.feed = calendar(
+            vevent("a", "MATH101 renamed", 1),
+            vevent("c", "New one", 3),
+            vevent("d", "And another", 4),
+        )
+        real_create = self.store.create_event
+        calls = []
+
+        def failing_create(*a, **kw):
+            calls.append(1)
+            if len(calls) == 2:
+                raise RuntimeError("disk full")
+            return real_create(*a, **kw)
+
+        with mock.patch.object(self.store, "create_event", side_effect=failing_create):
+            with self.assertRaises(RuntimeError):
+                self.svc.sync(sub.id)
+        self.assertEqual(self.titles(), before)
+
+
+class PrivateAddressTests(unittest.TestCase):
+    """A subscription never fetches from this machine or a private
+    network (no network is used: these are refused before connecting)."""
+
+    def test_private_and_local_addresses_are_refused(self):
+        for url in (
+            "http://127.0.0.1/cal.ics",
+            "http://localhost:8000/api/v1/sessions",
+            "http://192.168.0.1/cal.ics",
+            "http://10.1.2.3/cal.ics",
+            "http://169.254.169.254/latest/meta-data",
+            "http://[::1]/cal.ics",
+            "http://[::ffff:127.0.0.1]/cal.ics",
+        ):
+            with self.subTest(url=url), self.assertRaises(calendar_feeds.FeedError):
+                calendar_feeds.fetch(url)
+
+    def test_a_redirect_into_the_private_network_is_refused(self):
+        import urllib.request
+
+        handler = calendar_feeds._CheckedRedirects()
+        req = urllib.request.Request("https://calendar.example/feed.ics")
+        for target in ("http://127.0.0.1/admin", "file:///etc/passwd"):
+            with self.subTest(target=target), self.assertRaises(calendar_feeds.FeedError):
+                handler.redirect_request(req, None, 302, "Found", {}, target)

@@ -41,6 +41,14 @@ PROCESSING = frozenset(
     }
 )
 RECENT_LIMIT = 12
+
+
+def is_processing(sess) -> bool:
+    """The AI is working on it (or about to): not one that waits for an
+    API key, which nothing will process until the key is set."""
+    return sess.status in PROCESSING and not sess.waiting_for_key
+
+
 DAY_START, DAY_END = 8, 19  # the Today timeline, widened to fit events
 
 
@@ -100,6 +108,8 @@ def _event_status(ctx: _Ctx, ev) -> tuple[str, str, str | None]:
             return "Summary ready", "st-ok", url
         if sess.status == storage.STATUS_FAILED:
             return "Processing failed", "st-bad", url
+        if sess.waiting_for_key:
+            return "Waiting for an API key", "st-later", url
         return "Summarising", "st-busy", url
     start = timeutil.to_local(ev.starts_at)
     end = (
@@ -123,6 +133,28 @@ def _event_view(ctx: _Ctx, ev) -> dict[str, Any]:
     start = timeutil.to_local(ev.starts_at)
     end = timeutil.to_local(ev.ends_at) if ev.ends_at else None
     label, sc, rec = _event_status(ctx, ev)
+    if ev.all_day:
+        # A date, not a time: listed first as "all day", kept off the
+        # hour grids (see _timed).
+        return {
+            "id": ev.id,
+            "title": ev.title,
+            "location": ev.location or "",
+            "description": (ev.description or "").strip().split("\n")[0],
+            "date": start.date(),
+            "start": "all day",
+            "end": "",
+            "start_min": -1,
+            "end_min": -1,
+            "all_day": True,
+            "cc": ctx.cc(ev.course_id),
+            "status": label,
+            "sc": sc,
+            "url": rec or f"/calendar?day={start.date().isoformat()}",
+            "recording": rec,
+            "kind": ev.kind,
+            "is_past": (end or start) <= ctx.now,
+        }
     start_min = start.hour * 60 + start.minute
     end_min = (end.hour * 60 + end.minute) if end and end.date() == start.date() else start_min + 60
     return {
@@ -141,8 +173,14 @@ def _event_view(ctx: _Ctx, ev) -> dict[str, Any]:
         "url": rec or f"/calendar?day={start.date().isoformat()}",
         "recording": rec,
         "kind": ev.kind,
+        "all_day": False,
         "is_past": (end or start + _dt.timedelta(hours=1)) <= ctx.now,
     }
+
+
+def _timed(views: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The views that go on an hour grid: not the all-day ones."""
+    return [v for v in views if not v["all_day"]]
 
 
 def _events_between(ctx: _Ctx, first: _dt.date, days: int) -> list[dict[str, Any]]:
@@ -176,7 +214,7 @@ def _schedule(ctx: _Ctx, week_offset: int) -> dict[str, Any]:
             }
         )
     sunday = monday + _dt.timedelta(days=6)
-    today_events = (
+    today_events = _timed(
         [v for v in week_events if v["date"] == ctx.today]
         if week_offset == 0
         else _events_between(ctx, ctx.today, 1)
@@ -204,8 +242,9 @@ def _schedule(ctx: _Ctx, week_offset: int) -> dict[str, Any]:
 def _next_up(ctx: _Ctx) -> dict[str, Any] | None:
     events, _ = current_app_events_service().list(
         starts_after=timeutil.fmt(ctx.now),
-        limit=1,
+        limit=20,
     )
+    events = [ev for ev in events if not ev.all_day][:1]
     if not events:
         return None
     view = _event_view(ctx, events[0])
@@ -237,16 +276,20 @@ def _gist(ctx: _Ctx, sess) -> str:
             text = summary["content"]
         if text:
             return _first_sentence(text)
-    transcript = ctx.store.get_artifact(sess.id, "transcript")
-    if transcript and transcript.get("content"):
-        lines = parse_transcript_lines(transcript["content"])
+    head = ctx.store.artifact_head(sess.id, "transcript")
+    if head:
+        lines = parse_transcript_lines(head)
         words = " ".join(line["text"] for line in lines[:3])
         if sess.kind == "voice_memo":
             return "“" + _first_sentence(words, 140) + "”"
-        if sess.status in PROCESSING:
+        if sess.waiting_for_key:
+            return "Transcribed; the summary waits for an API key."
+        if is_processing(sess):
             return "The transcript is ready and searchable; the summary follows in a minute."
         return _first_sentence(words)
-    if sess.status in PROCESSING:
+    if sess.waiting_for_key:
+        return "Waiting for an API key."
+    if is_processing(sess):
         return "Being transcribed."
     return ""
 
@@ -263,7 +306,7 @@ def _recording_item(ctx: _Ctx, sess) -> dict[str, Any]:
             ],
         )
     )
-    processing = sess.status in PROCESSING
+    processing = is_processing(sess)
     failed = sess.status == storage.STATUS_FAILED
     filed_tasks, _ = ctx.store.filed_from(sess.id)
     filed = [
@@ -452,7 +495,7 @@ def home_context(week_offset: int = 0) -> dict[str, Any]:
     ctx = _Ctx()
     deadlines, deadline_total = _deadlines(ctx)
     todos, open_todos = _todos(ctx)
-    processing = sum(1 for s in ctx.store.list_sessions() if s.status in PROCESSING)
+    processing = sum(1 for s in ctx.store.list_sessions() if is_processing(s))
     return {
         "now": ctx.now,
         "date_label": f"{ctx.now:%A} {ctx.now.day} {ctx.now:%B}",

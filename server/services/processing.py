@@ -22,9 +22,10 @@ Any exception short-circuits the pipeline to ``status='failed'`` with
 a useful ``status_detail`` so the user can see what went wrong and
 retry.
 
-The function is intentionally synchronous: the device blocks on the
-``/finish`` response, so we keep the conversation in one round-trip.
-A background-thread version can come later if the latency hurts.
+It runs on the background worker (web/pipeline.py), one recording at
+a time; ``/finish`` answers as soon as the audio is stitched. A
+recording without an API key waits instead (``WAITING_FOR_KEY``), and
+a failure in an AI step is retried by itself (``AUTO_RETRY_DELAYS``).
 
 The providers are injectable for tests; see
 :func:`run_post_finish_pipeline` for the contract.
@@ -32,8 +33,10 @@ The providers are injectable for tests; see
 
 from __future__ import annotations
 
+import datetime as _dt
 import json
-import traceback
+import logging
+import re
 
 import timeutil
 from services import filing
@@ -48,9 +51,16 @@ from storage import (
     STATUS_SUMMARISING,
     STATUS_TRANSCRIBED,
     STATUS_TRANSCRIBING,
+    WAITING_FOR_KEY,
     Storage,
     title_is_placeholder,
 )
+
+#: What the no-key provider used to store as a transcript and summary;
+#: such recordings are put back to wait (reset_placeholder_sessions).
+_PLACEHOLDER_TRANSCRIPT = "[no transcript - no LLM provider configured]"
+
+log = logging.getLogger(__name__)
 
 # Why the pipeline stopped. Used to label the ``failed`` status so the
 # UI can distinguish "transcription failed" from "classification failed"
@@ -62,6 +72,7 @@ REASON_EXTRACT_FAILED = "extract_failed"
 REASON_NO_AUDIO = "no_audio"
 REASON_NO_TRANSCRIPT = "no_transcript"
 REASON_NOT_READY = "not_ready"
+REASON_NO_PROVIDER = "no_provider"
 
 #: ``status_detail`` of a session that finished with no speech in it.
 NO_SPEECH_DETAIL = "no speech detected"
@@ -70,6 +81,25 @@ TRANSCRIPT_ONLY_KINDS = frozenset({"voice_memo"})
 #: Kinds that get no summary. A command recording ("add X to my
 #: calendar") still goes through extraction, so its request is filed.
 NO_SUMMARY_KINDS = TRANSCRIPT_ONLY_KINDS | {"command"}
+#: A failed recording is retried automatically after these waits
+#: (seconds), then left failed: most AI failures (rate limits, an
+#: outage) pass within the hour.
+AUTO_RETRY_DELAYS = (10 * 60, 60 * 60)
+#: Failures worth an automatic retry: the AI steps.
+_AUTO_RETRY_REASONS = frozenset(
+    {
+        REASON_TRANSCRIBE_FAILED,
+        REASON_CLASSIFY_FAILED,
+        REASON_SUMMARISE_FAILED,
+        REASON_EXTRACT_FAILED,
+    }
+)
+
+#: A request recording is only deleted once filed if it is this short
+#: and the label is this sure; anything else is kept (in Other), so a
+#: lecture the model mislabels can never lose its audio.
+COMMAND_MAX_SECONDS = 120.0
+COMMAND_MIN_CONFIDENCE = 0.8
 
 
 def _set_status(
@@ -156,19 +186,18 @@ def run_post_finish_pipeline(
     Tests that want to exercise just the classification or just
     the summary path can pass a different one for each.
 
-    With ``resume=True`` (used by the boot sweep for sessions
-    stranded by a server restart), steps whose artifact was
-    already persisted by a previous run are skipped: an existing
-    transcript artifact means the recording is not transcribed
-    again (the expensive step), an existing summary artifact means
-    summarisation is skipped. Statuses still walk the legal
-    transition chain so the transition guard stays satisfied. The
-    manual retry endpoint deliberately uses ``resume=False`` (full
-    redo).
+    With ``resume=True`` (the worker always resumes: after a restart,
+    a Retry, an automatic retry), steps whose artifact was already
+    persisted by a previous run are skipped: an existing transcript
+    artifact means the recording is not transcribed again (the
+    expensive step), an existing summary artifact means summarisation
+    is skipped. Statuses still walk the legal transition chain so the
+    transition guard stays satisfied. "Process again from scratch"
+    deletes the artifacts first (web.pipeline.reprocess).
 
     The pipeline walks these states:
 
-      1. ``transcribing``  → call transcript_provider.transcribe(wav)
+      1. ``transcribing``  → call transcript_provider.transcribe(audio)
       2. ``transcribed``   → store the transcript artifact
       3. ``classifying``   → call classifier.classify(transcript)
       4. ``summarising``   → call llm_provider.summarize(transcript, kind)
@@ -216,6 +245,9 @@ def run_post_finish_pipeline(
             llm_provider = classifier
 
     full_path = ctx["full_path"]
+    # Its length, measured once (pages show it; the request-recording
+    # guard needs it).
+    recording_seconds(storage, session_id)
 
     # 0. Calendar time-match (no AI). Correlate the recording's
     # start with calendar events; on a match the kind, course, and
@@ -240,6 +272,9 @@ def run_post_finish_pipeline(
             and existing["content"].strip()
         ):
             resume_transcript = existing["content"]
+
+    if resume_transcript is None and not _configured(transcript_provider):
+        return _wait_for_key(storage, session_id)
 
     try:
         _set_status(storage, session_id, STATUS_TRANSCRIBING)
@@ -335,6 +370,10 @@ def run_post_finish_pipeline(
             "bad_transition",
             str(exc),
         )
+    # Without a text model nothing more can be done: the transcript is
+    # kept, and the rest runs once the key is set.
+    if not (_configured(classifier) and _configured(llm_provider)):
+        return _wait_for_key(storage, session_id)
 
     # 5. Classify — unless the kind is already known. The calendar
     # time-match (step 0) sets kind/course/title from the matched
@@ -385,6 +424,7 @@ def run_post_finish_pipeline(
                 session_id,
                 kind,
                 confidence=confidence,
+                source="ai",
             )
         except _PipelineError as exc:
             return _mark_failed(
@@ -428,7 +468,7 @@ def run_post_finish_pipeline(
 
             ensure_memo_note(storage, session_id)
         except Exception:  # pragma: no cover  (defensive)
-            traceback.print_exc()
+            log.exception("voice memo note failed for %s", session_id)
         return {
             "ok": True,
             "kind": kind,
@@ -578,14 +618,17 @@ def run_post_finish_pipeline(
         )
 
     # 9. A request recording ("remind me to ...") is not kept once
-    # what it asked for is filed. If nothing could be filed it was
-    # probably misheard, so it moves to Other instead of vanishing.
+    # what it asked for is filed, but only when it is clearly one: short
+    # and confidently labelled. If nothing could be filed it was
+    # probably misheard; either way it moves to Other instead of
+    # vanishing.
     deleted = False
     if kind in filing.UNLINKED_KINDS:
-        if filed:
+        if filed and _safe_to_delete_command(storage, session_id, transcript, confidence):
             deleted = storage.delete_session(session_id)
         else:
-            storage.set_kind(session_id, "other", confidence=confidence)
+            source = sess_now.kind_source if kind_already_set else "ai"
+            storage.set_kind(session_id, "other", confidence=confidence, source=source)
 
     return {
         "ok": True,
@@ -596,6 +639,87 @@ def run_post_finish_pipeline(
         "extracted_items": len(items),
         "deleted": deleted,
     }
+
+
+def _configured(provider: LLMProvider | None) -> bool:
+    """False for the no-key provider (and a missing one)."""
+    return provider is not None and getattr(provider, "configured", True)
+
+
+def _wait_for_key(storage: Storage, session_id: str) -> dict:
+    """Leave a recording ``ready`` with :data:`WAITING_FOR_KEY`: no
+    placeholder transcript, no kind. The boot sweep requeues it, so it
+    is processed at the first start with the key set."""
+    storage.update_status(session_id, STATUS_READY, status_detail=WAITING_FOR_KEY)
+    return {"ok": False, "reason": REASON_NO_PROVIDER, "detail": WAITING_FOR_KEY}
+
+
+def reset_placeholder_sessions(storage: Storage) -> list[str]:
+    """Put recordings processed without a key before this was fixed
+    back to wait: drop the placeholder transcript and summary, and the
+    "other" kind the no-key classifier gave them (confidence 0). Their
+    kinds set by hand or by the calendar stay. Returns their ids."""
+    reset = []
+    for sess in storage.list_sessions():
+        transcript = storage.get_artifact(sess.id, "transcript")
+        if not transcript or (transcript.get("content") or "").strip() != _PLACEHOLDER_TRANSCRIPT:
+            continue
+        storage.delete_artifacts(sess.id, "transcript", "summary", "extraction")
+        if sess.kind == "other" and not sess.kind_confidence and sess.kind_source is None:
+            storage.set_kind(sess.id, None)
+        storage.update_status(sess.id, STATUS_READY, status_detail=WAITING_FOR_KEY)
+        reset.append(sess.id)
+    return reset
+
+
+def recording_seconds(storage: Storage, session_id: str) -> float | None:
+    """The stitched audio's length in seconds, measured once by decoding
+    and stored on the session. None when it can't be measured."""
+    sess = storage.get_session(session_id)
+    if sess is None:
+        return None
+    if sess.duration_s is not None:
+        return sess.duration_s
+    path = storage.open_full_audio(session_id)
+    if path is None:
+        return None
+    from services import transcode
+
+    seconds = transcode.decode_duration(path, ffmpeg_path=storage.ffmpeg_path)
+    if seconds is not None:
+        storage.set_duration(session_id, seconds)
+    return seconds
+
+
+_TIMESTAMP = re.compile(r"^\[(?:(\d+):)?(\d{1,2}):(\d{2})\]", re.MULTILINE)
+
+
+def _last_timestamp(transcript: str) -> float | None:
+    """Seconds of the last ``[MM:SS]`` / ``[H:MM:SS]`` marker, if any."""
+    found = _TIMESTAMP.findall(transcript or "")
+    if not found:
+        return None
+    h, m, s = found[-1]
+    return int(h or 0) * 3600 + int(m) * 60 + int(s)
+
+
+def _safe_to_delete_command(
+    storage: Storage,
+    session_id: str,
+    transcript: str,
+    confidence: float | None,
+) -> bool:
+    """A filed request recording may be deleted only if it is known to
+    be short and the label is confident. Unknown length means keep."""
+    if confidence is None or confidence < COMMAND_MIN_CONFIDENCE:
+        return False
+    seconds = recording_seconds(storage, session_id)
+    spoken = _last_timestamp(transcript)
+    if seconds is None:
+        seconds = spoken
+    elif spoken is not None:
+        seconds = max(seconds, spoken)
+    return seconds is not None and seconds <= COMMAND_MAX_SECONDS
 
 
 def _summary_payload(summary: Summary) -> str:
@@ -642,7 +766,7 @@ def _file_items(
             list(items) if kind in filing.UNLINKED_KINDS else [],
         )
     except Exception:  # pragma: no cover  (defensive)
-        traceback.print_exc()
+        log.exception("filing items failed for %s", session_id)
         return 0
     return sum(counts.values())
 
@@ -665,7 +789,7 @@ def _apply_title(storage: Storage, session_id: str, topic: str) -> None:
                 source="calendar" if base else "ai",
             )
     except Exception:  # pragma: no cover  (defensive)
-        traceback.print_exc()
+        log.exception("naming the recording failed for %s", session_id)
 
 
 def _time_match_session(storage: Storage, session_id: str) -> bool:
@@ -687,11 +811,12 @@ def _time_match_session(storage: Storage, session_id: str) -> bool:
         if sess is None or sess.kind is not None:
             return False
         events = EventsService(storage)
-        event = events.suggest_match(session_id)
-        if event is None:
+        found = events.suggest_match_scored(session_id)
+        if found is None:
             return False
+        event, score = found
         if event.kind in storage.RECORDING_KINDS:
-            storage.set_kind(session_id, event.kind, confidence=1.0)
+            storage.set_kind(session_id, event.kind, confidence=1.0, source="calendar")
         if event.course_id:
             try:
                 storage.set_session_course(session_id, event.course_id)
@@ -706,10 +831,10 @@ def _time_match_session(storage: Storage, session_id: str) -> bool:
                 )
             except (KeyError, ValueError):
                 pass
-        events.match_session(event.id, session_id, 1.0)
+        events.match_session(event.id, session_id, score)
         return True
     except Exception:  # pragma: no cover  (defensive)
-        traceback.print_exc()
+        log.exception("calendar match failed for %s", session_id)
         return False
 
 
@@ -741,8 +866,23 @@ def _mark_failed(
             STATUS_FAILED,
             status_detail=detail,
         )
+        _schedule_retry(storage, session_id, reason)
     except Exception:  # pragma: no cover
         # If even the failed-state write fails, log it but don't
         # re-raise — the pipeline must always return.
-        traceback.print_exc()
+        log.exception("could not mark %s failed", session_id)
     return {"ok": False, "reason": reason, "detail": detail}
+
+
+def _schedule_retry(storage: Storage, session_id: str, reason: str) -> None:
+    """Plan the next automatic retry (``AUTO_RETRY_DELAYS``), if any is
+    left and the failure was in an AI step."""
+    sess = storage.get_session(session_id)
+    if sess is None:
+        return
+    count = sess.retry_count
+    if reason not in _AUTO_RETRY_REASONS or count >= len(AUTO_RETRY_DELAYS):
+        storage.set_retry(session_id, count=count, at=None)
+        return
+    due = timeutil.local_now() + _dt.timedelta(seconds=AUTO_RETRY_DELAYS[count])
+    storage.set_retry(session_id, count=count + 1, at=timeutil.fmt(due))

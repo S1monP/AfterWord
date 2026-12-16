@@ -13,7 +13,9 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_random.h"
 #include "esp_wifi.h"
+#include "nvs.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "ui.h"
@@ -239,13 +241,43 @@ static esp_err_t not_found(httpd_req_t *req, httpd_err_code_t err) {
     return httpd_resp_send(req, NULL, 0);
 }
 
+// The portal network's password: AP_PASSWORD from secrets.h, or one this
+// device made up on first use and keeps in NVS (no shared default that
+// anyone could look up).
+static const char *portal_password(void) {
+#ifdef AP_PASSWORD
+    return AP_PASSWORD;
+#else
+    static char pw[16];
+    if (pw[0]) return pw;
+    nvs_handle_t h;
+    if (nvs_open("ai_nt_sys", NVS_READWRITE, &h) == ESP_OK) {
+        size_t len = sizeof(pw);
+        if (nvs_get_str(h, "ap_pw", pw, &len) != ESP_OK || strlen(pw) < 8) {
+            // Wi-Fi is on by now, so esp_random() is a true random source.
+            static const char abc[] = "abcdefghjkmnpqrstuvwxyz23456789";
+            for (int i = 0; i < 12; i++) pw[i] = abc[esp_random() % (sizeof(abc) - 1)];
+            pw[12] = '\0';
+            nvs_set_str(h, "ap_pw", pw);
+            nvs_commit(h);
+        }
+        nvs_close(h);
+    }
+    if (strlen(pw) < 8) {                   // NVS unusable: still not a shared one
+        for (int i = 0; i < 12; i++) pw[i] = 'a' + (char)(esp_random() % 26);
+        pw[12] = '\0';
+    }
+    return pw;
+#endif
+}
+
 void portal_run(uint32_t timeout_s) {
     s_saved = false;
     ui_set_portal(true);
 
     wifi_config_t ap = {0};
     strlcpy((char *)ap.ap.ssid, AP_SSID, sizeof(ap.ap.ssid));
-    strlcpy((char *)ap.ap.password, AP_PASSWORD, sizeof(ap.ap.password));
+    strlcpy((char *)ap.ap.password, portal_password(), sizeof(ap.ap.password));
     ap.ap.ssid_len = strlen(AP_SSID);
     ap.ap.channel = 1;
     ap.ap.max_connection = 2;
@@ -274,7 +306,7 @@ void portal_run(uint32_t timeout_s) {
     }
     dns_server_start();
     ESP_LOGI(TAG, "portal up: join '%s' (password '%s'), open http://192.168.4.1/",
-             AP_SSID, AP_PASSWORD);
+             AP_SSID, portal_password());
 
     int64_t end = esp_timer_get_time() + (int64_t)timeout_s * 1000000;
     while (!s_saved && esp_timer_get_time() < end) vTaskDelay(pdMS_TO_TICKS(200));

@@ -580,3 +580,88 @@ class M8AddArtifactTests(LRTestCase):
 
         hits = search.search(store, "needle")["recording"]
         self.assertEqual([h.best["text"] for h in hits], ["second needle"])
+
+
+class ListingCostTests(LRTestCase):
+    def test_listing_needs_no_file_checks_once_audio_is_stitched(self):
+        from unittest import mock
+
+        store = self.app.config["AFTERWORD_STORAGE"]
+        for n in range(3):
+            sid = f"ab12_list{n}"
+            store.upsert_session(
+                sid,
+                title="x",
+                expected_count=1,
+                sample_rate=22050,
+                channels=1,
+                bits_per_sample=16,
+                started_at="2026-01-15T10:00:00Z",
+            )
+            store.write_chunk(sid, 1, self.make_wav(bytes([n]) * 100))
+            self.assertTrue(store.finish_session(sid).ok)
+        with mock.patch.object(type(store), "full_audio_path", side_effect=AssertionError("stat")):
+            sessions = store.list_sessions()
+        self.assertEqual([s.received_chunks for s in sessions], [1, 1, 1])
+        self.assertTrue(all(s.full_audio_size > 0 for s in sessions))
+
+    def test_a_preview_reads_only_the_start_of_a_transcript(self):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        store.upsert_session(
+            "ab12_head",
+            title="x",
+            expected_count=1,
+            sample_rate=22050,
+            channels=1,
+            bits_per_sample=16,
+            started_at="2026-01-15T10:00:00Z",
+        )
+        store.add_artifact("ab12_head", "transcript", "a" * 50_000)
+        self.assertEqual(len(store.artifact_head("ab12_head", "transcript", 100)), 100)
+        self.assertEqual(store.artifact_head("ab12_head", "summary"), "")
+
+
+class ConcurrencyTests(LRTestCase):
+    def _announced(self, sid, n=2):
+        store = self.app.config["AFTERWORD_STORAGE"]
+        store.upsert_session(
+            sid,
+            title="x",
+            expected_count=n,
+            sample_rate=22050,
+            channels=1,
+            bits_per_sample=16,
+            started_at="2026-01-15T10:00:00Z",
+        )
+        return store
+
+    def test_two_finishes_at_once_stitch_once(self):
+        import threading
+
+        store = self._announced("ab12_race")
+        parts = [self.make_wav(bytes([k]) * 4000) for k in (1, 2)]
+        for k, part in enumerate(parts, 1):
+            store.write_chunk("ab12_race", k, part)
+        results, start = [], threading.Barrier(4)
+
+        def finish():
+            start.wait()
+            results.append(store.finish_session("ab12_race"))
+
+        threads = [threading.Thread(target=finish) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertTrue(all(r.ok for r in results))
+        self.assertEqual(sorted(r.reason for r in results).count("stitched"), 1)
+        self.assertEqual(store.full_audio_path("ab12_race").read_bytes(), b"".join(parts))
+
+    def test_a_chunk_arriving_after_finish_cannot_change_the_audio(self):
+        store = self._announced("ab12_late", n=1)
+        store.write_chunk("ab12_late", 1, self.make_wav(b"\x01" * 400))
+        self.assertTrue(store.finish_session("ab12_late").ok)
+        audio = store.full_audio_path("ab12_late").read_bytes()
+        with self.assertRaises(storage.AlreadyStored):
+            store.write_chunk("ab12_late", 1, self.make_wav(b"\x09" * 400))
+        self.assertEqual(store.full_audio_path("ab12_late").read_bytes(), audio)

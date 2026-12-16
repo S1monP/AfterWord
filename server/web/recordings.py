@@ -23,7 +23,7 @@ from web.common import (
     rec_title,
     recording_url,
 )
-from web.home import PROCESSING
+from web.home import PROCESSING, is_processing
 
 # Which recordings each page lists.
 PAGES: dict[str, dict[str, Any]] = {
@@ -57,6 +57,8 @@ def _status(sess) -> tuple[str, str]:
         return "Uploading", "st-busy"
     if sess.status == storage.STATUS_FAILED:
         return "Failed", "st-bad"
+    if sess.waiting_for_key:
+        return "Waiting for an API key", "st-later"
     if sess.status in (
         storage.STATUS_STITCHING,
         storage.STATUS_READY,
@@ -216,7 +218,7 @@ def reader(listing: Listing, sess) -> dict[str, Any]:
         chip = {"meeting": "Meeting", "voice_memo": "Voice memo"}.get(kind, "Recording")
         if row["course"]:
             chip = f"{row['course']} · {chip}"
-    processing = sess.status in PROCESSING or sess.status == storage.STATUS_RECEIVING
+    processing = is_processing(sess) or sess.status == storage.STATUS_RECEIVING
     return {
         "sess": sess,
         "row": row,
@@ -229,6 +231,10 @@ def reader(listing: Listing, sess) -> dict[str, Any]:
         "points_label": "Decisions" if kind == "meeting" else "Key points",
         "processing": processing,
         "failed": sess.status == storage.STATUS_FAILED,
+        "waiting_for_key": sess.waiting_for_key,
+        # Audio the recorder lost, in seconds (1024 samples at 22.05 kHz).
+        "lost_seconds": round(sess.dropped_frames * 1024 / 22050, 1),
+        "retry_at": _retry_label(sess),
         "no_speech": sess.status == storage.STATUS_DONE and sess.status_detail == NO_SPEECH_DETAIL,
         "note": (sess.status_detail or "").capitalize()
         if sess.status == storage.STATUS_DONE and not summary
@@ -237,13 +243,26 @@ def reader(listing: Listing, sess) -> dict[str, Any]:
     }
 
 
+def _retry_label(sess: storage.Session) -> str:
+    """When a failed recording is tried again by itself: "14:20", or
+    "Mon 14:20" on another day; "" when no retry is planned."""
+    if sess.status != storage.STATUS_FAILED or not sess.retry_at:
+        return ""
+    at = timeutil.to_local(sess.retry_at)
+    if at is None:
+        return ""
+    return f"{at:%H:%M}" if at.date() == timeutil.local_today() else f"{at:%a %H:%M}"
+
+
 def page_context(page: str, selected_id: str, mode: str) -> dict[str, Any]:
     listing = Listing(page)
     selected = None
     auto = False
+    missing = False
     if selected_id:
         selected = listing.store.get_session(selected_id)
-    if selected is None and listing.sessions:
+        missing = selected is None
+    if selected is None and listing.sessions and not missing:
         # Desktop opens the newest; on the phone the list shows instead.
         selected = max(listing.sessions, key=lambda s: s.started_at or "")
         auto = True
@@ -258,5 +277,6 @@ def page_context(page: str, selected_id: str, mode: str) -> dict[str, Any]:
         "reader": reader(listing, selected) if selected else None,
         "selected_id": selected.id if selected else "",
         "auto_selected": auto,
+        "missing": missing,
         "courses": listing.courses,
     }

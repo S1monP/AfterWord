@@ -6,16 +6,24 @@ from __future__ import annotations
 
 import json
 import re
-import time
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, current_app, g, has_request_context, request, url_for
+from flask import (
+    Flask,
+    abort,
+    current_app,
+    g,
+    has_request_context,
+    jsonify,
+    make_response,
+    request,
+    url_for,
+)
 from markupsafe import Markup, escape
 
 import search
 import services
-import services.classification
 import services.courses
 import services.events
 import services.llm
@@ -49,11 +57,6 @@ def current_app_events_service() -> services.events.EventsService:
 def current_app_subscriptions_service():
     """The calendar subscriptions service (services/calendar_feeds.py)."""
     return current_app.config["AFTERWORD_SUBSCRIPTIONS_SERVICE"]
-
-
-def current_app_classification_service() -> services.classification.ClassificationService:
-    """Pull the ClassificationService off the active Flask app."""
-    return current_app.config["AFTERWORD_CLASSIFICATION_SERVICE"]
 
 
 def current_app_courses_service() -> services.courses.CoursesService:
@@ -254,15 +257,57 @@ def asset(filename: str) -> str:
     return url_for("static", filename=filename, v=version)
 
 
+def all_pages(list_fn, page: int = 500, **filters) -> list:
+    """Every item a ``(items, total)`` list call has, page by page, so a
+    long list is never cut off silently at one page."""
+    items: list = []
+    while True:
+        batch, total = list_fn(limit=page, offset=len(items), **filters)
+        items.extend(batch)
+        if not batch or len(items) >= total:
+            return items
+
+
+def json_object() -> dict[str, Any]:
+    """The request's JSON body as an object. No body (or one that is
+    not JSON, like a form) is ``{}``; broken JSON, or JSON that is not
+    an object (an array, a string), answers 400 ``invalid_json``."""
+    payload = request.get_json(silent=True)
+    if payload is None:
+        if request.is_json and request.get_data(cache=True):
+            abort(make_response(jsonify({"error": "invalid_json"}), 400))
+        return {}
+    if not isinstance(payload, dict):
+        abort(
+            make_response(
+                jsonify({"error": "invalid_json", "detail": "the body must be a JSON object"}), 400
+            )
+        )
+    return payload
+
+
 def nav_context() -> dict[str, Any]:
     """What the navigation shows on every page: counts per page and the
-    courses with their number of lectures."""
+    courses with their number of lectures. Worked out once per request
+    (a page that renders several templates asks more than once)."""
+    if has_request_context() and "afterword_nav" in g:
+        return g.afterword_nav
+    nav = _nav_context()
+    if has_request_context():
+        g.afterword_nav = nav
+    return nav
+
+
+def _nav_context() -> dict[str, Any]:
     store = current_app_storage()
     counts = {"lecture": 0, "meeting": 0, "voice_memo": 0, "other": 0}
+    failed = dict.fromkeys(counts, 0)
     by_course: dict[str, int] = {}
     for sess in store.list_sessions():
         key = sess.kind if sess.kind in KIND_PAGES else "other"
         counts[key] += 1
+        if sess.status == storage.STATUS_FAILED:
+            failed[key] += 1
         if sess.kind == "lecture" and sess.course_id:
             by_course[sess.course_id] = by_course.get(sess.course_id, 0) + 1
     _, note_total = current_app_notes_service().list(limit=1)
@@ -274,6 +319,9 @@ def nav_context() -> dict[str, Any]:
         "notes": note_total,
         "other": counts["other"],
         "todos": open_todos,
+        # Recordings the AI could not finish, per page, so a failure
+        # shows without opening every list.
+        "failed": failed,
         "courses": [{"course": c, "lectures": by_course.get(c.id, 0)} for c in courses],
     }
 
@@ -343,12 +391,15 @@ _STATUS_LABEL = {
 
 
 def _estimate_duration_seconds(session: storage.Session) -> float:
-    """Duration of a session's stitched audio via ffprobe.
+    """Duration of a session's stitched audio: the length measured by
+    the pipeline (stored on the session), else an ffprobe estimate.
 
-    Results are cached per (session id, file size) — the stitched
+    Estimates are cached per (session id, file size) — the stitched
     file never changes, so the probe runs once per file per process
     instead of once per list render.
     """
+    if session.duration_s is not None:
+        return session.duration_s
     if not session.full_audio_size or session.full_audio_size <= 8:
         return 0.0
     cache = _DURATION_CACHE
@@ -406,14 +457,6 @@ def _default_title_from_iso(iso_ts: str) -> str:
     else:
         time_str = "0000"
     return f"rec_{date}T{time_str}"
-
-
-def _file_mtime_iso(path: Path) -> str | None:
-    try:
-        mtime = path.stat().st_mtime
-    except OSError:
-        return None
-    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime))
 
 
 # ---------------------------------------------------------------------------
