@@ -1,12 +1,12 @@
 # The AfterWord server only (server/). The recorder's firmware (hardware/)
 # is not part of the image; .dockerignore keeps it out of the build context.
 
-FROM python:3.14-slim-trixie AS build
+FROM python:3.15-slim-trixie AS build
 COPY server/requirements.txt /tmp/requirements.txt
 RUN python -m venv /venv \
     && /venv/bin/pip install --no-cache-dir --disable-pip-version-check -r /tmp/requirements.txt
 
-FROM python:3.14-slim-trixie
+FROM python:3.15-slim-trixie
 RUN apt-get update \
     && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends ffmpeg \
