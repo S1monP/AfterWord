@@ -8,7 +8,7 @@ click==8.5.0
     #   x-wr-timezone
 flask==3.1.3
     # via -r requirements.in
-icalendar==7.3.0
+icalendar==7.3.3
     # via
     #   -r requirements.in
     #   recurring-ical-events
@@ -28,13 +28,13 @@ python-dateutil==2.9.0.post0
     # via
     #   icalendar
     #   recurring-ical-events
-recurring-ical-events==3.8.2
+recurring-ical-events==3.10.3
     # via -r requirements.in
 six==1.17.0
     # via python-dateutil
-snowballstemmer==3.1.1
+snowballstemmer==3.2.1
     # via -r requirements.in
-typing-extensions==4.16.0 ; python_full_version < '3.13'
+typing-extensions==4.16.0
     # via icalendar
 tzdata==2026.6
     # via
@@ -48,5 +48,5 @@ werkzeug==3.1.9
     # via flask
 x-wr-timezone==2.0.1
     # via recurring-ical-events
-zeroconf==0.152.0
+zeroconf==0.154.1
     # via -r requirements.in
