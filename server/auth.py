@@ -61,7 +61,7 @@ DEVICE_ENDPOINTS = frozenset(
     }
 )
 #: Reachable without logging in.
-OPEN_ENDPOINTS = frozenset({"auth.login", "static"})
+OPEN_ENDPOINTS = frozenset({"auth.login", "static", "healthz"})
 
 #: Wrong passwords allowed from one address, and from all addresses,
 #: within FAIL_WINDOW seconds before logins are refused for a while.

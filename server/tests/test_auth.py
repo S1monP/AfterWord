@@ -195,3 +195,12 @@ class RevokeLoginTests(_AuthCase):
         client2 = app2.test_client()
         client2.set_cookie("session", cookie.value)
         self.assertEqual(client2.get("/api/v1/sessions").status_code, 401)
+
+
+class HealthTests(_AuthCase):
+    CFG = {"web_password": PASSWORD, "device_token": TOKEN}
+
+    def test_healthz_needs_no_login(self):
+        resp = self.client.get("/healthz")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.get_json(), {"status": "ok"})
