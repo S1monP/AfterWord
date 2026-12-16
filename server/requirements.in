@@ -6,11 +6,11 @@
 Flask>=3.0,<4.0
 
 # Parses .ics calendar files (import and subscriptions).
-icalendar>=5.0
+icalendar>=7.3.3
 
 # Calendar subscriptions: expands repeating events (RRULE, EXDATE, moved
 # and cancelled occurrences) inside a date window. Pure Python.
-recurring-ical-events>=3.3
+recurring-ical-events>=3.10.3
 
 # Time zone database for zoneinfo (Windows has none built in; see
 # timeutil.py).
@@ -21,8 +21,8 @@ waitress>=3.0
 
 # The server's name on the home network (http://afterword.local; mdns.py,
 # AFTERWORD_MDNS_NAME). Pure Python.
-zeroconf>=0.130
+zeroconf>=0.154.1
 
 # Search: word stems, so "лекция" finds "лекции" and "meeting" finds
 # "meetings" (search.py). Pure Python.
-snowballstemmer>=2.2
+snowballstemmer>=3.2.1
