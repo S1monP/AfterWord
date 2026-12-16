@@ -1,8 +1,10 @@
 name: tests
 
+# Pull requests and main run these through build.yml, before the image.
 on:
   push:
-  pull_request:
+    branches-ignore: [main]
+  workflow_call:
 
 permissions:
   contents: read
@@ -20,8 +22,8 @@ jobs:
       run:
         working-directory: server
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - name: ffmpeg (uploads and stitching are tested with the real one)
@@ -42,7 +44,7 @@ jobs:
       run:
         working-directory: hardware/firmware/test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: ADTS chunk repair
         run: cc -O2 -Wall -Wextra -I ../main test_adts.c ../main/adts.c -o test_adts && ./test_adts
       - name: Session start file and folder names
