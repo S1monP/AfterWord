@@ -685,10 +685,10 @@ class TranscriptionProvider(LLMProvider):
                 if not isinstance(seg, dict):
                     continue
                 shifted = dict(seg)
-                for field in ("start", "end"):
-                    value = shifted.get(field)
+                for key in ("start", "end"):
+                    value = shifted.get(key)
                     if isinstance(value, (int, float)):
-                        shifted[field] = float(value) + offset
+                        shifted[key] = float(value) + offset
                 segments.append(shifted)
         text = payload.get("text")
         return (segments, text if isinstance(text, str) else None)
