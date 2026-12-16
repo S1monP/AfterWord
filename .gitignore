@@ -28,3 +28,7 @@ hardware/firmware/main/secrets.h
 hardware/firmware/test/*.exe
 hardware/firmware/test/*.tmp
 
+
+# Docker deployment: the real settings and data next to compose.yaml.
+/.env
+/data/

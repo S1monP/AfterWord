@@ -1,0 +1,27 @@
+# Copy to /opt/stacks/afterword/ with a .env next to it (see DEPLOY.md).
+services:
+  afterword:
+    image: ghcr.io/s1monp/afterword:latest
+    container_name: afterword
+    restart: unless-stopped
+    env_file: .env
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    networks:
+      - web
+    volumes:
+      - ./data:/data
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+
+networks:
+  web:
+    external: true

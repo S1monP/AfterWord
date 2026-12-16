@@ -180,6 +180,12 @@ def create_app(config: config_mod.Config | None = None) -> Flask:
             "is_due_today": _is_due_today,
         }
 
+    @app.get("/healthz")
+    def healthz() -> Any:
+        """For health checks: the server answers and the database reads."""
+        app.config["AFTERWORD_STORAGE"].get_settings()
+        return jsonify({"status": "ok"})
+
     register_filters(app)
     for bp in web.BLUEPRINTS:
         app.register_blueprint(bp)
