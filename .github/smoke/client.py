@@ -26,7 +26,8 @@ def call(method, path, body=None, headers=None):
 status, headers, body = call("GET", "/healthz")
 assert (status, json.loads(body)) == (200, {"status": "ok"}), (status, body)
 assert "default-src 'self'" in headers["Content-Security-Policy"]
-assert call("GET", "/healthz", headers={"Host": "other.example.org"})[0] == 400
+other = {"Host": "other.example.org", "X-Forwarded-Host": "other.example.org"}
+assert call("GET", "/healthz", headers=other)[0] == 400
 assert call("GET", "/")[0] == 302  # to the login page
 
 # An https Origin is only accepted if X-Forwarded-Proto was believed.
